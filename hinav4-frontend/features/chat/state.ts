@@ -1,4 +1,4 @@
-import type { ArtifactKind, LinkItem, ServerEvent } from "./protocol";
+import type { ArtifactKind, LinkItem, MusicTrack, ServerEvent } from "./protocol";
 import { isDone } from "./protocol";
 
 export type Part =
@@ -24,6 +24,11 @@ export interface MusicPlayback {
   videoId: string;
   title: string;
   url: string;
+  artist?: string;
+  tracks: MusicTrack[];
+  queueIndex: number;
+  currentTime: number;
+  duration: number | null;
   yt_ui: "hidden" | "show";
 }
 
@@ -36,6 +41,9 @@ export interface ChatState {
   phase: Phase;
   connection: Connection;
   musicPlayback: MusicPlayback | null;
+  musicRecommendations: MusicTrack[];
+  musicControlPending: boolean;
+  musicControlError: string | null;
   /** after Stop: swallow late frames until the server's done:true */
   cancelled: boolean;
 }
@@ -43,6 +51,8 @@ export interface ChatState {
 export type Action =
   | { type: "send"; id: string; text: string }
   | { type: "event"; event: ServerEvent; doneKey: string }
+  | { type: "music_control_pending" }
+  | { type: "music_control_timeout" }
   | { type: "connection"; status: Connection }
   | { type: "stalled" }
   | { type: "stop" }
@@ -53,6 +63,9 @@ export const initialState: ChatState = {
   phase: "idle",
   connection: "connecting",
   musicPlayback: null,
+  musicRecommendations: [],
+  musicControlPending: false,
+  musicControlError: null,
   cancelled: false,
 };
 
@@ -72,6 +85,64 @@ function isToolFailure(value: unknown): boolean {
   }
   return typeof value === "object" && value !== null && !Array.isArray(value)
     && typeof (value as Record<string, unknown>).error === "string";
+}
+
+function musicQueue(value: unknown): MusicTrack[] | undefined {
+  let parsed = value;
+  for (let attempt = 0; attempt < 2 && typeof parsed === "string"; attempt++) {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  const payload = parsed as Record<string, unknown>;
+  if (payload.hina_music_queue !== true || !Array.isArray(payload.tracks)) return undefined;
+
+  const tracks = payload.tracks.flatMap((item): MusicTrack[] => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
+    const track = item as Record<string, unknown>;
+    if (
+      typeof track.videoId !== "string"
+      || !/^[A-Za-z0-9_-]{11}$/.test(track.videoId)
+      || typeof track.title !== "string"
+      || !track.title.trim()
+      || typeof track.url !== "string"
+      || !track.url.startsWith("https://www.youtube.com/watch?v=")
+    ) return [];
+    return [{
+      videoId: track.videoId,
+      title: track.title.trim(),
+      url: track.url,
+      ...(typeof track.artist === "string" && track.artist.trim() ? { artist: track.artist.trim() } : {}),
+      ...(typeof track.duration === "number" && Number.isFinite(track.duration) && track.duration > 0 ? { duration: track.duration } : {}),
+    }];
+  });
+  return tracks.length ? tracks : undefined;
+}
+
+function validMusicTracks(value: unknown): MusicTrack[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): MusicTrack[] => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
+    const track = item as Record<string, unknown>;
+    if (
+      typeof track.videoId !== "string"
+      || !/^[A-Za-z0-9_-]{11}$/.test(track.videoId)
+      || typeof track.title !== "string"
+      || !track.title.trim()
+      || typeof track.url !== "string"
+      || !track.url.startsWith("https://www.youtube.com/watch?v=")
+    ) return [];
+    return [{
+      videoId: track.videoId,
+      title: track.title.trim(),
+      url: track.url,
+      ...(typeof track.artist === "string" && track.artist.trim() ? { artist: track.artist.trim() } : {}),
+      ...(typeof track.duration === "number" && Number.isFinite(track.duration) && track.duration > 0 ? { duration: track.duration } : {}),
+    }];
+  });
 }
 
 function applyEvent(msg: Message, ev: ServerEvent) {
@@ -152,17 +223,65 @@ export function reducer(state: ChatState, a: Action): ChatState {
         ],
       };
     case "event": {
+      if (a.event.type === "music_control_result") {
+        return {
+          ...state,
+          musicControlPending: false,
+          musicControlError: a.event.ok ? null : a.event.error ?? "Music control failed.",
+        };
+      }
+
+      let event = a.event;
+      let musicPlayback = state.musicPlayback;
+      if (a.event.type === "tool_result" && a.event.ok !== false) {
+        const tracks = musicQueue(a.event.output) ?? musicQueue(a.event.summary);
+        if (tracks) {
+          const current = tracks[0];
+          musicPlayback = {
+            state: "playing",
+            videoId: current.videoId,
+            title: current.title,
+            url: current.url,
+            artist: current.artist,
+            tracks,
+            queueIndex: 0,
+            currentTime: 0,
+            duration: current.duration ?? null,
+            yt_ui: "hidden",
+          };
+          event = {
+            ...a.event,
+            summary: `Playing ${current.title} · ${tracks.length - 1} related tracks cached`,
+            output: undefined,
+          };
+        }
+      }
+
       if (a.event.type === "music_playback") {
         if (a.event.state === "stopped") {
-          return { ...state, musicPlayback: null };
+          return {
+            ...state,
+            musicPlayback: null,
+            musicRecommendations: a.event.recommendations === undefined ? state.musicRecommendations : validMusicTracks(a.event.recommendations),
+            musicControlPending: false,
+            musicControlError: null,
+          };
         }
         return {
           ...state,
+          musicControlPending: false,
+          musicControlError: null,
+          musicRecommendations: a.event.recommendations === undefined ? state.musicRecommendations : validMusicTracks(a.event.recommendations),
           musicPlayback: {
             state: a.event.state,
             videoId: a.event.videoId,
             title: a.event.title,
             url: a.event.url,
+            artist: a.event.artist,
+            tracks: a.event.tracks ?? state.musicPlayback?.tracks ?? [],
+            queueIndex: a.event.queueIndex ?? state.musicPlayback?.queueIndex ?? 0,
+            currentTime: a.event.currentTime ?? state.musicPlayback?.currentTime ?? 0,
+            duration: a.event.duration ?? state.musicPlayback?.duration ?? null,
             yt_ui: a.event.yt_ui,
           },
         };
@@ -178,12 +297,23 @@ export function reducer(state: ChatState, a: Action): ChatState {
       }
       const msg: Message = { ...last, parts: [...last.parts] };
       msgs[msgs.length - 1] = msg;
-      applyEvent(msg, a.event);
+      applyEvent(msg, event);
       if (finished) msg.done = true;
-      return { ...state, messages: msgs, phase: finished ? "idle" : "streaming" };
+      return {
+        ...state,
+        messages: msgs,
+        musicPlayback,
+        musicControlPending: musicPlayback === state.musicPlayback ? state.musicControlPending : false,
+        musicControlError: musicPlayback === state.musicPlayback ? state.musicControlError : null,
+        phase: finished ? "idle" : "streaming",
+      };
     }
     case "stalled":
       return state.phase === "streaming" ? { ...state, phase: "stalled" } : state;
+    case "music_control_pending":
+      return { ...state, musicControlPending: true, musicControlError: null };
+    case "music_control_timeout":
+      return { ...state, musicControlPending: false, musicControlError: "The music player did not respond. Try that control again." };
     case "stop":
     case "connection": {
       const lost = a.type === "connection" && a.status === "closed";
@@ -206,10 +336,17 @@ export function reducer(state: ChatState, a: Action): ChatState {
       return {
         ...state, messages: msgs, phase: "idle",
         connection: lost ? "closed" : state.connection,
+        musicControlPending: lost || a.type === "stop" ? false : state.musicControlPending,
+        musicControlError: lost ? "The music player connection was interrupted." : state.musicControlError,
         cancelled: a.type === "stop" ? true : state.cancelled,
       };
     }
     case "clear":
-      return { ...initialState, connection: state.connection, musicPlayback: state.musicPlayback };
+      return {
+        ...initialState,
+        connection: state.connection,
+        musicPlayback: state.musicPlayback,
+        musicRecommendations: state.musicRecommendations,
+      };
   }
 }

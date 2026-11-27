@@ -885,6 +885,8 @@ def research_web(
     max_passages: int = 10,
     max_chars: int = 8000,
     max_workers: int = 8,
+    page_timeout: float = 10.0,
+    searxng_timeout: float = 15.0,
     include_ai_mode: bool = True,
     include_searxng: bool = True,
     include_searxng_images: bool = True,
@@ -946,6 +948,7 @@ def research_web(
                 engines=engines,
                 categories="general",
                 language=hl,
+                timeout=searxng_timeout,
                 time_range=time_range,
             )
         except Exception as exc:
@@ -963,6 +966,7 @@ def research_web(
                 engines=engines,
                 categories="images",
                 language=hl,
+                timeout=searxng_timeout,
             )
         except Exception as exc:
             logger.debug("SearXNG image search skipped/failed: %s", exc)
@@ -984,7 +988,7 @@ def research_web(
     if searx_items:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs_map = {
-                pool.submit(scrape_page, it["url"], max_chars, 10.0, cache_dir): it["url"]
+                pool.submit(scrape_page, it["url"], max_chars, page_timeout, cache_dir): it["url"]
                 for it in searx_items
             }
             for fut in as_completed(futs_map):

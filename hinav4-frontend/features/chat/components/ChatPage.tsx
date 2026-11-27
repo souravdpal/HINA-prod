@@ -1,10 +1,11 @@
 "use client";
 import { useState } from "react";
-import { Bot, Eraser, Settings2, Wifi, WifiOff } from "lucide-react";
+import { Bot, Eraser, Globe, Image as ImageIcon, Music2, Plus, Settings2, Sparkles, Wifi, WifiOff } from "lucide-react";
 import { CanvasProvider, useCanvas } from "../canvas-context";
 import { ConfigProvider, useModelConfig } from "../config-context";
 import { useChat } from "../hooks/useChat";
 import { MusicNowPlaying } from "./MusicNowPlaying";
+import { MusicRecommendations } from "./MusicRecommendations";
 import "../styles/chat.css";
 import { CanvasPanel } from "./CanvasPanel";
 import { Composer } from "./Composer";
@@ -36,30 +37,64 @@ function Shell() {
 
   return (
     <div className="chat-root" data-canvas={Boolean(doc && config.features.canvas)}>
+      <aside className="sidebar" aria-label="Workspace navigation">
+        <div className="sidebar-brand">
+          <span className="brand-symbol"><Sparkles size={18} aria-hidden /></span>
+          <span className="sidebar-brand-copy"><strong>Hina</strong><small>AI workspace</small></span>
+        </div>
+        <button type="button" className="sidebar-new" onClick={chat.clear}>
+          <Plus size={17} aria-hidden />
+          <span>New chat</span>
+        </button>
+        <div className="sidebar-section-label" id="sidebar-tools-label">Available tools</div>
+        <section className="sidebar-tools" aria-labelledby="sidebar-tools-label">
+          <div><span className="sidebar-tool-icon"><Globe size={15} aria-hidden /></span><span>Web research</span></div>
+          <div><span className="sidebar-tool-icon"><ImageIcon size={15} aria-hidden /></span><span>Image search</span></div>
+          <div><span className="sidebar-tool-icon"><Music2 size={15} aria-hidden /></span><span>Music</span></div>
+        </section>
+        <MusicRecommendations
+          tracks={chat.state.musicRecommendations}
+          disabled={connection !== "open"}
+          pending={chat.state.musicControlPending}
+          onPlay={(videoId) => chat.controlMusic("play", undefined, videoId)}
+        />
+        <div className="sidebar-spacer" />
+        <div className="sidebar-account">
+          <span className="sidebar-avatar"><Bot size={17} aria-hidden /></span>
+          <span><strong>{config.name}</strong><small>{connection === "open" ? "Connected" : "Reconnecting"}</small></span>
+          <span className="sidebar-online" data-state={connection} aria-hidden />
+        </div>
+      </aside>
       <main className="main">
         <header className="top">
-          <Bot size={18} aria-hidden />
-          <strong>{config.name}</strong>
+          <div className="top-title">
+            <strong>{messages.length ? "Conversation" : "New conversation"}</strong>
+            <span>Ask, explore, and create with Hina</span>
+          </div>
           <span className="conn" data-state={connection}>
             {connection === "open" ? <Wifi size={14} /> : <WifiOff size={14} />}
             {connection === "open" ? "Connected" : connection === "connecting" ? "Connecting" : "Offline, retrying"}
           </span>
           <span className="spacer" />
-          <button type="button" onClick={chat.clear} aria-label="Clear chat"><Eraser size={17} /></button>
-          <button type="button" onClick={() => setMaker((v) => !v)} aria-label="Model feature maker"><Settings2 size={17} /></button>
+          <button type="button" onClick={chat.clear} aria-label="Clear chat" title="Clear chat"><Eraser size={17} /></button>
+          <button type="button" onClick={() => setMaker((v) => !v)} aria-label="Customize Hina" title="Customize Hina"><Settings2 size={17} /></button>
         </header>
-        <MessageList messages={messages} musicPlayback={chat.state.musicPlayback} />
-        {chat.state.musicPlayback && (
-          <div className="music-dock">
-            <MusicNowPlaying
-              playback={chat.state.musicPlayback}
-              disabled={phase !== "idle" || connection !== "open"}
-              onCommand={chat.send}
-            />
-          </div>
-        )}
+        <MessageList
+          messages={messages}
+          musicPlayback={chat.state.musicPlayback}
+          onSuggestion={(prompt) => chat.send(prompt)}
+        />
+        <div className="music-dock">
+          <MusicNowPlaying
+            playback={chat.state.musicPlayback}
+            disabled={connection !== "open"}
+            pending={chat.state.musicControlPending}
+            controlError={chat.state.musicControlError}
+            onControl={chat.controlMusic}
+          />
+        </div>
         <Composer
-          phase={phase} connection={connection} doneKey={config.protocol.doneKey} stallMs={config.protocol.stallMs}
+          phase={phase} connection={connection}
           onSubmit={submit} onStop={chat.stop}
         />
       </main>

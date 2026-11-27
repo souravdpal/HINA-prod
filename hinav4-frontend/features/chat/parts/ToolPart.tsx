@@ -24,19 +24,21 @@ function ToolIcon({ name }: { name: string }) {
 }
 
 function outputRecord(value: unknown): Record<string, unknown> | undefined {
-  if (typeof value === "string") {
+  let parsed = value;
+  for (let attempt = 0; attempt < 2 && typeof parsed === "string"; attempt++) {
     try {
-      const parsed: unknown = JSON.parse(value);
-      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-        ? parsed as Record<string, unknown>
-        : undefined;
+      parsed = JSON.parse(parsed);
     } catch {
       return undefined;
     }
   }
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown>
     : undefined;
+}
+
+function isMusicQueue(value: unknown) {
+  return outputRecord(value)?.hina_music_queue === true;
 }
 
 function argumentText(args: Record<string, unknown> | undefined) {
@@ -67,6 +69,14 @@ function resultDescription(part: PartProps<"tool">["part"]) {
   const data = outputData ?? summaryData;
   const summary = readableSummary(part.summary);
 
+  if (data?.hina_music_queue === true) {
+    const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+    const first = tracks[0];
+    const title = outputRecord(first)?.title;
+    const label = typeof title === "string" && title.trim() ? title.trim() : "your track";
+    return `Playing ${label} · ${Math.max(0, tracks.length - 1)} related tracks cached`;
+  }
+
   if (part.state === "error") {
     const error = data?.error ?? data?.message;
     if (typeof error === "string") return error;
@@ -75,10 +85,21 @@ function resultDescription(part: PartProps<"tool">["part"]) {
     return "The tool could not complete.";
   }
 
+  const toolName = part.name.toLowerCase();
+  if ((toolName === "web_search" || toolName === "read_website") && data) {
+    const searchSummary = data.summary ?? data.content ?? data.text;
+    if (typeof searchSummary === "string" && searchSummary.trim()) {
+      const excerpt = searchSummary.replace(/\s+/g, " ").trim();
+      return excerpt.length > 150 ? `${excerpt.slice(0, 147)}…` : excerpt;
+    }
+    const sourceCount = Array.isArray(data.links) ? data.links.length : 0;
+    if (sourceCount > 0) return `${sourceCount} sources found`;
+  }
+
   const imageCount = Array.isArray(data?.images)
     ? data.images.length
     : typeof data?.count === "number" ? data.count : undefined;
-  if (imageCount !== undefined && (part.name.includes("image") || Array.isArray(data?.images))) {
+  if (imageCount !== undefined && toolName.includes("image")) {
     return `${imageCount} ${imageCount === 1 ? "image" : "images"} found`;
   }
   if (summary) return summary;
@@ -94,7 +115,10 @@ export function ToolPart({ part }: PartProps<"tool">) {
   const { config } = useModelConfig();
   const def = config.tools[part.name] ?? config.toolFallback;
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const hasDetails = Boolean((config.toolCalls.showArgs && part.args) || part.output !== undefined);
+  const musicInternals = ["play_music", "pause_music", "stop_music"].includes(part.name)
+    || isMusicQueue(part.summary)
+    || isMusicQueue(part.output);
+  const hasDetails = !musicInternals && Boolean((config.toolCalls.showArgs && part.args) || part.output !== undefined);
   const durationMs = part.durationMs;
   const summary = resultDescription(part);
   const action = actionDescription(part.name, part.args);
@@ -128,7 +152,7 @@ export function ToolPart({ part }: PartProps<"tool">) {
       )}
       {hasDetails && detailsOpen && (
         <div className="tool-details">
-          <span className="tool-details-label">Developer details</span>
+          <span className="tool-details-label">Execution details</span>
           <div className="tool-detail-content">
             {config.toolCalls.showArgs && part.args && (
               <section className="tool-detail-section">

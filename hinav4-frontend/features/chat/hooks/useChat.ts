@@ -10,8 +10,23 @@ export function useChat(config: ModelConfig) {
   const cfg = useRef(config);
   const stateRef = useRef(state);
   const sock = useRef<ChatSocket | null>(null);
+  const hasMusicPlayback = state.musicPlayback !== null;
 
   useEffect(() => { cfg.current = config; stateRef.current = state; });
+
+  useEffect(() => {
+    if (state.connection !== "open") return;
+    const sync = () => sock.current?.send({ type: "music_control", action: "sync" });
+    sync();
+    const timer = window.setInterval(sync, hasMusicPlayback ? 4000 : 5000);
+    return () => window.clearInterval(timer);
+  }, [state.connection, hasMusicPlayback]);
+
+  useEffect(() => {
+    if (!state.musicControlPending) return;
+    const timer = window.setTimeout(() => dispatch({ type: "music_control_timeout" }), 25000);
+    return () => window.clearTimeout(timer);
+  }, [state.musicControlPending]);
 
   // one socket per URL
   useEffect(() => {
@@ -43,6 +58,14 @@ export function useChat(config: ModelConfig) {
     return true;
   }, []);
 
+  const controlMusic = useCallback((action: "pause" | "resume" | "stop" | "next" | "previous" | "seek" | "play", position?: number, videoId?: string) => {
+    const s = stateRef.current;
+    if (s.connection !== "open" || s.musicControlPending || !sock.current) return false;
+    if (!sock.current.send({ type: "music_control", action, position, videoId })) return false;
+    dispatch({ type: "music_control_pending" });
+    return true;
+  }, []);
+
   const stop = useCallback(() => {
     sock.current?.send({ type: "cancel" });
     dispatch({ type: "stop" });
@@ -60,5 +83,5 @@ export function useChat(config: ModelConfig) {
     }
   }, []);
 
-  return { state, send, stop, clear, simulate };
+  return { state, send, stop, clear, simulate, controlMusic };
 }

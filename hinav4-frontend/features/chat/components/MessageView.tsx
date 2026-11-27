@@ -23,6 +23,11 @@ export function MessageView({
   const content: ReactNode[] = [];
   for (let index = 0; index < msg.parts.length;) {
     const part = msg.parts[index];
+    if (part.kind === "text" && part.text.includes('"hina_music_queue"')) {
+      index++;
+      continue;
+    }
+
     if (part.kind === "tool") {
       const tools: Extract<Part, { kind: "tool" }>[] = [];
       while (index < msg.parts.length && msg.parts[index].kind === "tool") {

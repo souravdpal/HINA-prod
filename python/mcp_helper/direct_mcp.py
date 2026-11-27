@@ -7,18 +7,48 @@ DIRECT_MCP_MODES = {
     "image-search": "images",
 }
 _DIRECT_MENTION_RE = re.compile(r"^\s*@([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\s+(.*))?\s*$", re.DOTALL)
+_IMAGE_NOUN_RE = re.compile(r"\b(?:images?|pics?|pictures?|photos?|photographs?)\b", re.IGNORECASE)
+_IMAGE_SEARCH_SHAPE_RE = re.compile(
+    r"\b(?:images?|pics?|pictures?|photos?|photographs?)\s+(?:of|for)\b|"
+    r"\b(?:pics?|photos?|pictures?|photographs?)\s*[?!.,]*$",
+    re.IGNORECASE,
+)
 _IMAGE_INTENT_PREFIX_RE = re.compile(
     r"^\s*(?:(?:could you|can you)\s+)?(?:please\s+)?"
-    r"(?:show|find|get|search(?:\s+for)?|look\s+for)\s+(?:me\s+)?",
+    r"(?:show|find|get|search(?:\s+for)?|look(?:\s+for|\s+up)?|display|send)\s+(?:me\s+)?",
     re.IGNORECASE,
 )
-_IMAGE_TYPE_PREFIX_RE = re.compile(
-    r"^\s*(?:(?:some|a|an|the)\s+)?(?:images?|pics?|pictures?|photos?|photographs?)\b"
-    r"(?:\s+(?:of|for)\s+|\s+)?",
+_IMAGE_FOLLOWUP_RE = re.compile(
+    r"\s+(?:and|also|plus)\s+"
+    r"(?:tell me|explain|what|who|how|where|when|why|is|are|does|do)\b.*$",
     re.IGNORECASE,
 )
-_IMAGE_TYPE_SUFFIX_RE = re.compile(
-    r"\s+(?:images?|pics?|pictures?|photos?|photographs?)\s*$",
+_IMAGE_NOUN_PHRASE_RE = re.compile(
+    r"\b(?:images?|pics?|pictures?|photos?|photographs?)\s+(?:of|for)\b",
+    re.IGNORECASE,
+)
+_IMAGE_CLEANUP_RE = re.compile(r"\b(?:images?|pics?|pictures?|photos?|photographs?|please|some|the|a|an|me)\b", re.IGNORECASE)
+_IMAGE_EXPLANATION_RE = re.compile(r"^(?:how|why|what|when|where|who|whether)\b", re.IGNORECASE)
+_CURRENT_FOLLOWUP_RE = re.compile(
+    r"\b(?:and|also|plus|tell me|what|who|how|where|when|why|is|are|does|do|doing)\b.*"
+    r"\b(?:now|nowadays|nowdays|today|currently|recent(?:ly)?|latest|these days|up to)\b",
+    re.IGNORECASE,
+)
+_FILE_OUTPUT_RE = re.compile(
+    r"(?:\b(?:and|then|also)\s+)?\b(?:make|create|write|save|export|download|give(?:\s+me)?|provide)\b"
+    r".{0,36}\b(?:\.txt|txt|text\s+file|text\s+document)(?:\s+(?:file|format|document))?\b[^\w]*$",
+    re.IGNORECASE,
+)
+_RESEARCH_INTENT_RE = re.compile(
+    r"\b(?:find|search|research|look\s+up|compare|best|top|latest|review|reviews|recommend)\b",
+    re.IGNORECASE,
+)
+_WEB_REQUEST_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:could you|can you|would you|please)\s+)*(?:find|search(?:\s+for)?|research|look\s+up|browse(?:\s+for)?|compare|check)\s+",
+    re.IGNORECASE,
+)
+_RECENT_WEB_QUERY_RE = re.compile(
+    r"\b(?:latest|recent|current|today(?:'s)?|newest|up[ -]to[ -]date)\b",
     re.IGNORECASE,
 )
 
@@ -37,11 +67,71 @@ def parse_direct_mcp_mention(
 
 
 def infer_image_query(user_text: str) -> Optional[str]:
-    """Recover a missing image-search query from a clear image-search request."""
+    """Extract the subject from a natural-language image request, if present."""
+    if not _IMAGE_NOUN_RE.search(user_text):
+        return None
+    intent_prefix = _IMAGE_INTENT_PREFIX_RE.match(user_text)
+    if intent_prefix and _IMAGE_EXPLANATION_RE.match(user_text[intent_prefix.end():].lstrip()):
+        return None
+    if not intent_prefix and not _IMAGE_SEARCH_SHAPE_RE.search(user_text):
+        return None
+
     query = _IMAGE_INTENT_PREFIX_RE.sub("", user_text, count=1)
-    query = _IMAGE_TYPE_PREFIX_RE.sub("", query, count=1)
-    query = _IMAGE_TYPE_SUFFIX_RE.sub("", query, count=1)
-    query = query.strip(" \t\r\n.,!?")
+    query = _IMAGE_FOLLOWUP_RE.sub("", query, count=1)
+    query = _IMAGE_NOUN_PHRASE_RE.sub(" ", query)
+    query = _IMAGE_CLEANUP_RE.sub(" ", query)
+    query = re.sub(r"\s+", " ", query).strip(" \t\r\n.,!?-")
+    return query or None
+
+
+def infer_current_research_query(user_text: str, image_query: str) -> Optional[str]:
+    """Turn an image request with a current-status follow-up into a web query."""
+    if not image_query or not _CURRENT_FOLLOWUP_RE.search(user_text):
+        return None
+    return f"{image_query} latest news, recent projects, and current activities"
+
+
+def infer_research_file_query(user_text: str) -> Optional[str]:
+    """Extract a web research query when the user asks for a text-file deliverable."""
+    match = _FILE_OUTPUT_RE.search(user_text)
+    if not match or not _RESEARCH_INTENT_RE.search(user_text):
+        return None
+
+    query = user_text[:match.start()].strip(" \t\r\n,;:-")
+    query = re.sub(r"^\s*@web-research\s*", "", query, flags=re.IGNORECASE)
+    query = re.sub(r"^(?:(?:please|can you|could you|help me)\s+)+", "", query, flags=re.IGNORECASE)
+    query = re.sub(
+        r"^(?:find|search(?:\s+for)?|research|look\s+up|compare|list|recommend)\s+",
+        "",
+        query,
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(r"^(?:the\s+web\s+for|online\s+for)\s+", "", query, flags=re.IGNORECASE)
+    query = re.sub(r"\s+", " ", query).strip(" \t\r\n,;:-")
+    return query or None
+
+
+def infer_web_research_query(user_text: str) -> Optional[str]:
+    """Extract a clear natural-language web search request for direct execution."""
+    if infer_image_query(user_text) or _FILE_OUTPUT_RE.search(user_text):
+        return None
+
+    prefix = _WEB_REQUEST_PREFIX_RE.match(user_text)
+    recent = _RECENT_WEB_QUERY_RE.search(user_text)
+    if not prefix and not recent:
+        return None
+
+    query = user_text[prefix.end():] if prefix else user_text
+    query = re.sub(
+        r"^\s*(?:(?:what(?:'s|\s+is|\s+are)|tell me(?:\s+about)?|show me|give me|explain)\s+)+",
+        "",
+        query,
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(r"^(?:the|a|an|some)\s+", "", query, flags=re.IGNORECASE)
+    query = re.sub(r"\s+as\s+(?:a\s+)?(?:summary|report|answer)\s*$", "", query, flags=re.IGNORECASE)
+    query = re.sub(r"\s+please\s*$", "", query, flags=re.IGNORECASE)
+    query = re.sub(r"\s+", " ", query).strip(" \t\r\n,;:-.!?")
     return query or None
 
 

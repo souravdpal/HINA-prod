@@ -17,7 +17,7 @@ interface McpServerCatalog {
 }
 
 interface Props {
-  phase: Phase; connection: Connection; doneKey: string; stallMs: number;
+  phase: Phase; connection: Connection;
   onSubmit: (text: string) => boolean; onStop: () => void;
 }
 
@@ -32,7 +32,7 @@ function getMention(text: string, cursor: number) {
 }
 
 /** Locked while phase != idle. Only a frame with done:true (reducer -> idle) unlocks it. */
-export function Composer({ phase, connection, doneKey, stallMs, onSubmit, onStop }: Props) {
+export function Composer({ phase, connection, onSubmit, onStop }: Props) {
   const [text, setText] = useState("");
   const [caretPosition, setCaretPosition] = useState(0);
   const [activeServerIndex, setActiveServerIndex] = useState(0);
@@ -119,8 +119,8 @@ export function Composer({ phase, connection, doneKey, stallMs, onSubmit, onStop
   };
 
   const hint =
-    phase === "stalled" ? `No data for ${Math.round(stallMs / 1000)}s. Still waiting for ${doneKey}:true.`
-    : phase === "streaming" ? `Running. Input unlocks when the model sends ${doneKey}:true.`
+    phase === "stalled" ? "This is taking longer than usual. You can wait or stop and try again."
+    : phase === "streaming" ? "Hina is working on your request…"
     : connection !== "open" ? "Reconnecting to the server…"
     : "Enter to send · Shift+Enter for a new line · @ for direct MCP tools · /clear and /config are commands.";
 

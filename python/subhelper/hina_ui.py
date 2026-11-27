@@ -6,7 +6,7 @@ hina_ui: one-file bridge from your Python agent / MCP server to the chat fronten
 What you get
   * `ui_send` MCP tool   - the model fills ONE json with any of the fields below, empty ones are ignored
   * `@track` decorator   - wrap any real tool and its tool card (running -> ok/error) is sent automatically
-  * `bridge.serve(fn)`   - receive user messages, run your model loop, `done:true` is guaranteed at the end
+  * `bridge.serve(fn)`   - receive user messages and optional music-control events
   * `bridge.emit(...)`   - send a frame yourself from plain Python
 
 Frame sent to the browser (all fields optional, empty = ignored):
@@ -329,12 +329,17 @@ class UIBridge:
 
     # -- receiving ----------------------------------------------------------------------
     async def messages(self) -> AsyncIterator[dict]:
-        """Yields {"type":"user_message","id","text"} and {"type":"cancel"} from the browser."""
+        """Yields user messages, cancellation, and music-control messages from the browser."""
         self.start()
         while True:
             yield await self._incoming.get()
 
-    async def serve(self, handler: Callable[[str], Awaitable[Any]]) -> None:
+    async def serve(
+        self,
+        handler: Callable[[str], Awaitable[Any]],
+        *,
+        music_control: Optional[Callable[..., Awaitable[Any]]] = None,
+    ) -> None:
         """
         Run forever:   await bridge.serve(my_handler)
         `my_handler(text)` is your model loop. When it returns (or fails, or the user hits Stop)
@@ -349,6 +354,12 @@ class UIBridge:
                 current = asyncio.create_task(self._turn(handler, str(msg.get("text", ""))))
             elif kind == "cancel" and current and not current.done():
                 current.cancel()
+            elif kind == "music_control" and music_control:
+                action = str(msg.get("action", ""))
+                if action in {"seek", "play"}:
+                    await music_control(action, msg.get("position"), msg.get("videoId"))
+                else:
+                    await music_control(action)
 
     async def _turn(self, handler: Callable[[str], Awaitable[Any]], text: str) -> None:
         try:
@@ -410,15 +421,47 @@ def track(fn: Optional[Callable] = None, *, name: Optional[str] = None, bridge: 
             try:
                 result = await f(*a, **kw) if is_async else await asyncio.to_thread(f, *a, **kw)
             except asyncio.CancelledError:
+                if not b.cancelled:
+                    await b.send({"tool": {
+                        "id": call_id,
+                        "name": tool_name,
+                        "state": "error",
+                        "summary": "Tool call stopped before it returned results.",
+                    }})
                 raise
             except Exception as e:
                 msg = (str(e) or type(e).__name__).splitlines()[0][:160]
                 await b.send({"tool": {"id": call_id, "name": tool_name, "state": "error", "summary": msg}})
                 raise
-            first = (result if isinstance(result, str) else json.dumps(result, default=str)).strip().splitlines()
-            frame_tool = {"id": call_id, "name": tool_name, "state": "ok", "summary": (first[0][:120] if first else "")}
-            if result not in (None, "", [], {}):
-                frame_tool["output"] = _json_safe(result, 4000)
+            result_text = result if isinstance(result, str) else json.dumps(result, default=str)
+            summary = result_text.strip().splitlines()[0][:120] if result_text.strip() else "Completed"
+            final_state = "ok"
+            try:
+                data = json.loads(result_text) if isinstance(result_text, str) else result
+                if isinstance(data, dict):
+                    if isinstance(data.get("error"), str) and data["error"].strip():
+                        summary = data["error"].strip().splitlines()[0][:120]
+                        final_state = "error"
+                    elif tool_name == "web_search" and isinstance(data.get("links"), list):
+                        count = len(data["links"])
+                        summary = f"{count} {'source' if count == 1 else 'sources'} found"
+                    elif isinstance(data.get("count"), int) and tool_name == "search_images":
+                        count = data["count"]
+                        summary = f"{count} {'image' if count == 1 else 'images'} found"
+                    elif isinstance(data.get("images"), list) and tool_name == "search_images":
+                        count = len(data["images"])
+                        summary = f"{count} {'image' if count == 1 else 'images'} found"
+                    elif isinstance(data.get("summary"), str) and data["summary"].strip():
+                        summary = data["summary"].strip().splitlines()[0][:120]
+                    elif isinstance(data.get("content"), str) and data["content"].strip():
+                        summary = data["content"].strip().splitlines()[0][:120]
+                    elif isinstance(data.get("links"), list):
+                        count = len(data["links"])
+                        summary = f"{count} {'source' if count == 1 else 'sources'} found"
+            except (TypeError, ValueError):
+                pass
+            # Keep activity cards informative without forwarding raw MCP payloads to the UI.
+            frame_tool = {"id": call_id, "name": tool_name, "state": final_state, "summary": summary}
             await b.send({"tool": frame_tool})
             return result
 

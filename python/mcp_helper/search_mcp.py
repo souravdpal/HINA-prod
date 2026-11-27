@@ -95,15 +95,23 @@ async def web_search(
     max_images: int = 5,
     gl: str = "IN",
     hl: str = "en",
+    fast: bool = False,
 ) -> str:
-    """Search the web and return structured AI summary, clean source links, and images."""
+    """Search the web and return compact source-linked evidence for Hina to summarize."""
     res = await asyncio.to_thread(
         research_web,
         query,
-        max_urls=6,
+        max_urls=3 if fast else 6,
         max_sources=max_sources,
         max_images=max_images,
-        max_passages=8,
+        max_passages=3 if fast else 8,
+        max_chars=2500 if fast else 8000,
+        max_workers=4 if fast else 8,
+        page_timeout=6.0 if fast else 10.0,
+        searxng_timeout=6.0 if fast else 15.0,
+        include_ai_mode=not fast,
+        include_searxng_images=max_images > 0,
+        use_cache=not fast,
         gl=gl,
         hl=hl,
         ai_user_data_dir=BASE_DIR / ".chrome_profile",
@@ -115,7 +123,6 @@ async def web_search(
         if getattr(res, "json_path", None)
         else {}
     )
-
     links = []
     for s in data.get("sources", []):
         url = s.get("url", "").strip()
@@ -144,14 +151,16 @@ async def web_search(
     ]
 
     raw_summary = data.get("ai_answer") or data.get("text_data") or ""
+    summary = _clean_text(raw_summary)
 
     payload = {
         "query": query,
-        "summary": _clean_text(raw_summary),
+        "summary": summary,
         "links": links,
         "images": images,
-        "archive_json_path": str(res.json_path) if getattr(res, "json_path", None) else None,
     }
+    if not summary and not links and not images:
+        payload["error"] = "The search providers returned no usable results. Check the web-search service and try again."
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
