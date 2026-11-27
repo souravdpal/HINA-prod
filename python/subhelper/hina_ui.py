@@ -1,0 +1,482 @@
+"""
+hina_ui: one-file bridge from your Python agent / MCP server to the chat frontend.
+
+    pip install websockets            (and `mcp` or `fastmcp` if you register the tool)
+
+What you get
+  * `ui_send` MCP tool   - the model fills ONE json with any of the fields below, empty ones are ignored
+  * `@track` decorator   - wrap any real tool and its tool card (running -> ok/error) is sent automatically
+  * `bridge.serve(fn)`   - receive user messages, run your model loop, `done:true` is guaranteed at the end
+  * `bridge.emit(...)`   - send a frame yourself from plain Python
+
+Frame sent to the browser (all fields optional, empty = ignored):
+  {"status":"", "icon":"", "tool":{"id","name","state","args","summary","output"}, "text":"",
+   "table":{"title","columns","rows"}, "images":[{"url","alt","caption"}], "links":[{"url","title","description"}],
+   "artifact":{"id","title","kind","language","content"}, "error":"", "done":false}
+Only `"done": true` ends a turn in the UI.
+"""
+import asyncio
+import functools
+import inspect
+import json
+import logging
+import os
+import time
+import uuid
+from collections import deque
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
+from urllib.parse import quote
+
+try:  # pydantic ships with mcp/fastmcp; the fallback only keeps this file importable without them
+    from pydantic import BaseModel
+except ImportError:  # pragma: no cover
+    BaseModel = object  # type: ignore
+
+log = logging.getLogger("hina_ui")
+
+DEFAULT_URL = os.environ.get("HINA_UI_WS", "ws://127.0.0.1:8787/agent")
+DEFAULT_TOKEN = os.environ.get("HINA_UI_TOKEN", "")
+
+# --------------------------------------------------------------------------------------
+# 1. The frame the model fills in
+# --------------------------------------------------------------------------------------
+
+
+class ToolInfo(BaseModel):
+    id: str = ""          # same id on "running" and on the later "ok"/"error" frame
+    name: str = ""        # key into `tools` in model.config.ts (label + icon)
+    state: str = ""       # "running" (default) | "ok" | "error"
+    args: Any = None      # shown when the card is expanded
+    summary: str = ""     # short result line on the card
+    output: Any = None    # full output, shown when expanded
+    model_config = {"extra": "ignore"}
+
+
+class TableInfo(BaseModel):
+    title: str = ""
+    columns: list[str] = []
+    rows: list[list[Any]] = []
+    model_config = {"extra": "ignore"}
+
+
+class ImageInfo(BaseModel):
+    url: str = ""
+    alt: str = ""
+    caption: str = ""
+    model_config = {"extra": "ignore"}
+
+
+class LinkInfo(BaseModel):
+    url: str = ""
+    title: str = ""
+    description: str = ""
+    model_config = {"extra": "ignore"}
+
+
+class ArtifactInfo(BaseModel):
+    id: str = ""          # reuse the same id to update it while streaming
+    title: str = ""
+    kind: str = ""        # "html" (live preview) | "code" | "markdown"
+    language: str = ""
+    content: str = ""
+    model_config = {"extra": "ignore"}
+
+
+def _d(x: Any) -> dict:
+    if x is None:
+        return {}
+    if hasattr(x, "model_dump"):
+        return x.model_dump()
+    return x if isinstance(x, dict) else {}
+
+
+def _s(v: Any) -> str:
+    return v.strip() if isinstance(v, str) else ("" if v is None else str(v).strip())
+
+
+_STATE_ALIASES = {
+    "done": "ok", "success": "ok", "succeeded": "ok", "completed": "ok", "complete": "ok", "finished": "ok",
+    "failed": "error", "fail": "error", "failure": "error", "start": "running", "started": "running",
+    "in_progress": "running", "pending": "running",
+}
+
+
+def build_frame(
+    *, status: str = "", icon: str = "", tool: Any = None, text: str = "", table: Any = None,
+    images: Any = None, links: Any = None, artifact: Any = None, error: str = "", done: bool = False,
+) -> dict:
+    """Drop everything empty, normalise sloppy model input. Returns {} if there is nothing to show."""
+    f: dict = {}
+
+    if _s(status):
+        f["status"] = _s(status)
+        if _s(icon):
+            f["icon"] = _s(icon)
+
+    t = _d(tool)
+    name = _s(t.get("name"))
+    tid = _s(t.get("id")) or name
+    if name or tid:
+        state = _s(t.get("state")).lower()
+        state = state if state in ("running", "ok", "error") else _STATE_ALIASES.get(state, "running")
+        out: dict = {"id": tid, "name": name, "state": state}
+        args = t.get("args")
+        if isinstance(args, str) and args.strip():
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {"value": args}
+        if args:
+            out["args"] = _json_safe(args)
+        if _s(t.get("summary")):
+            out["summary"] = _s(t["summary"])
+        if t.get("output") not in (None, "", [], {}):
+            out["output"] = _json_safe(t["output"], 4000)
+        f["tool"] = out
+
+    if isinstance(text, str) and text != "":
+        f["text"] = text
+
+    tb = _d(table)
+    cols = [str(c) for c in (tb.get("columns") or [])]
+    if cols:
+        f["table"] = {
+            "title": _s(tb.get("title")),
+            "columns": cols,
+            "rows": [list(r) for r in (tb.get("rows") or []) if isinstance(r, (list, tuple))],
+        }
+
+    imgs = [{k: _s(v) for k, v in _d(i).items() if _s(v)} for i in (images or [])]
+    imgs = [i for i in imgs if i.get("url")]
+    if imgs:
+        f["images"] = imgs
+
+    lks = [{k: _s(v) for k, v in _d(i).items() if _s(v)} for i in (links or [])]
+    lks = [i for i in lks if i.get("url")]
+    if lks:
+        f["links"] = lks
+
+    a = _d(artifact)
+    if isinstance(a.get("content"), str) and a["content"] != "":
+        kind = _s(a.get("kind")).lower()
+        f["artifact"] = {
+            "id": _s(a.get("id")) or "artifact",
+            "title": _s(a.get("title")) or "Untitled",
+            "kind": kind if kind in ("html", "code", "markdown") else "code",
+            "language": _s(a.get("language")),
+            "content": a["content"],
+        }
+
+    if _s(error):
+        f["error"] = _s(error)
+    if done is True:
+        f["done"] = True
+    return f
+
+
+def _json_safe(v: Any, limit: int = 600) -> Any:
+    """JSON round-trip with a size cap so a huge tool result can't flood the socket."""
+    try:
+        s = json.dumps(v, default=str, ensure_ascii=False)
+    except Exception:
+        s = json.dumps(str(v), ensure_ascii=False)
+    if len(s) > limit * 2 and isinstance(v, str):
+        return v[:limit] + " …"
+    if len(s) > limit * 8:
+        return s[: limit * 8] + " …"
+    return json.loads(s)
+
+
+# --------------------------------------------------------------------------------------
+# 2. The connection to the gateway
+# --------------------------------------------------------------------------------------
+
+
+class UIBridge:
+    """Keeps one reconnecting websocket to gateway.mjs. Frames sent while offline are buffered in order."""
+
+    def __init__(self, url: str = DEFAULT_URL, token: str = DEFAULT_TOKEN, max_buffer: int = 500):
+        if token and "token=" not in url:
+            url += ("&" if "?" in url else "?") + "token=" + quote(token)
+        self.url = url
+        self.max_buffer = max_buffer
+        self._pending: deque = deque()
+        self._task: Optional[asyncio.Task] = None
+        self._wake: Optional[asyncio.Event] = None
+        self._connected: Optional[asyncio.Event] = None
+        self._incoming: Optional[asyncio.Queue] = None
+        self._closing = False
+        self._cancelled = False
+        self._turn_open = False
+
+    # -- lifecycle ----------------------------------------------------------------------
+    def start(self) -> None:
+        """Idempotent. Needs a running event loop (every async entry point calls it for you)."""
+        if self._wake is None:
+            self._wake = asyncio.Event()
+            self._connected = asyncio.Event()
+            self._incoming = asyncio.Queue(maxsize=100)
+        if self._task is None or self._task.done():
+            self._closing = False
+            self._task = asyncio.get_running_loop().create_task(self._run(), name="hina_ui")
+
+    async def stop(self) -> None:
+        self._closing = True
+        if self._task:
+            self._task.cancel()
+
+    @property
+    def connected(self) -> bool:
+        return bool(self._connected and self._connected.is_set())
+
+    @property
+    def cancelled(self) -> bool:
+        """True after the user pressed Stop, until the next user message."""
+        return self._cancelled
+
+    async def wait_connected(self, timeout: float = 5.0) -> bool:
+        self.start()
+        try:
+            await asyncio.wait_for(self._connected.wait(), timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def _run(self) -> None:
+        try:
+            import websockets
+        except ImportError:
+            log.error("hina_ui needs the 'websockets' package:  pip install websockets")
+            return
+        backoff = 0.5
+        while not self._closing:
+            try:
+                async with websockets.connect(self.url, max_size=16 * 1024 * 1024, open_timeout=5) as ws:
+                    log.info("hina_ui connected to %s", self.url.split("?")[0])
+                    self._connected.set()
+                    self._wake.set()  # flush anything buffered while offline
+                    backoff = 0.5
+                    reader = asyncio.create_task(self._read(ws))
+                    writer = asyncio.create_task(self._write(ws))
+                    done, pending = await asyncio.wait({reader, writer}, return_when=asyncio.FIRST_COMPLETED)
+                    for p in pending:
+                        p.cancel()
+                    for d in done:
+                        d.exception()  # mark retrieved
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("hina_ui connection problem: %s", e)
+            finally:
+                self._connected.clear()
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 8)
+
+    async def _read(self, ws) -> None:
+        async for raw in ws:
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            kind = msg.get("type")
+            if kind == "user_message":
+                self._cancelled = False
+                self._turn_open = True
+            elif kind == "cancel":
+                self._cancelled = True
+            if self._incoming.full():
+                self._incoming.get_nowait()  # nobody is listening (e.g. MCP subprocess): drop oldest
+            self._incoming.put_nowait(msg)
+
+    async def _write(self, ws) -> None:
+        while True:
+            await self._wake.wait()
+            self._wake.clear()
+            while self._pending:
+                await ws.send(self._pending[0])  # if this raises, the frame stays queued for the reconnect
+                self._pending.popleft()
+
+    async def _drain(self, timeout: float) -> None:
+        end = time.monotonic() + timeout
+        while self._pending and self.connected and time.monotonic() < end:
+            await asyncio.sleep(0.005)
+
+    # -- sending ------------------------------------------------------------------------
+    async def send(self, frame: dict) -> bool:
+        """Send an already-built frame. Returns True if the socket is connected."""
+        if not frame:
+            return False
+        self.start()
+        self._turn_open = frame.get("done") is not True
+        self._pending.append(json.dumps(frame, ensure_ascii=False, default=str))
+        while len(self._pending) > self.max_buffer:
+            self._pending.popleft()
+        self._wake.set()
+        if self.connected:
+            await self._drain(2.0)  # keeps frames ordered w.r.t. whatever the model does next
+        return self.connected
+
+    async def emit(self, **fields: Any) -> bool:
+        """bridge.emit(status="Installing…", tool={"id": "t1", "name": "run_command"}, text="…", done=False)"""
+        return await self.send(build_frame(**fields))
+
+    async def finish(self, text: str = "") -> None:
+        """Send done:true if the turn is still open. Safe to call more than once."""
+        if self._turn_open or text:
+            await self.send(build_frame(text=text, done=True) if text else {"done": True})
+
+    # -- receiving ----------------------------------------------------------------------
+    async def messages(self) -> AsyncIterator[dict]:
+        """Yields {"type":"user_message","id","text"} and {"type":"cancel"} from the browser."""
+        self.start()
+        while True:
+            yield await self._incoming.get()
+
+    async def serve(self, handler: Callable[[str], Awaitable[Any]]) -> None:
+        """
+        Run forever:   await bridge.serve(my_handler)
+        `my_handler(text)` is your model loop. When it returns (or fails, or the user hits Stop)
+        a done:true frame is sent for you, so the UI can never stay locked.
+        """
+        current: Optional[asyncio.Task] = None
+        async for msg in self.messages():
+            kind = msg.get("type")
+            if kind == "user_message":
+                if current and not current.done():
+                    current.cancel()
+                current = asyncio.create_task(self._turn(handler, str(msg.get("text", ""))))
+            elif kind == "cancel" and current and not current.done():
+                current.cancel()
+
+    async def _turn(self, handler: Callable[[str], Awaitable[Any]], text: str) -> None:
+        try:
+            await handler(text)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log.exception("agent handler failed")
+            await self.emit(error=f"{type(e).__name__}: {e}")
+        finally:
+            await self.finish()
+
+
+_default: Optional[UIBridge] = None
+
+
+def get_bridge() -> UIBridge:
+    """Process-wide bridge (URL/token from HINA_UI_WS / HINA_UI_TOKEN)."""
+    global _default
+    if _default is None:
+        _default = UIBridge()
+    return _default
+
+
+# --------------------------------------------------------------------------------------
+# 3. Automatic tool cards for your real tools
+# --------------------------------------------------------------------------------------
+
+
+def track(fn: Optional[Callable] = None, *, name: Optional[str] = None, bridge: Optional[UIBridge] = None):
+    """
+    Wrap a tool so the UI shows a tool card without the model doing anything:
+        running (with args) -> ok / error (with summary + output).
+
+        @mcp.tool()
+        @track                      # or @track(name="create_next_app")
+        async def create_next_app(path: str): ...
+
+    `name` is the key in model.config.ts -> tools (label + icon). Default: the function name.
+    Put @track UNDER @mcp.tool().
+    """
+
+    def deco(f: Callable):
+        tool_name = name or f.__name__
+        is_async = inspect.iscoroutinefunction(f)
+        sig = inspect.signature(f)
+
+        @functools.wraps(f)
+        async def wrapper(*a, **kw):
+            b = bridge or get_bridge()
+            if b.cancelled:
+                return "The user pressed Stop. Do not call more tools; end your turn."
+            call_id = uuid.uuid4().hex[:8]
+            try:
+                args = _json_safe(dict(sig.bind_partial(*a, **kw).arguments))
+            except Exception:
+                args = None
+            await b.send({"tool": {"id": call_id, "name": tool_name, "state": "running", **({"args": args} if args else {})}})
+            try:
+                result = await f(*a, **kw) if is_async else await asyncio.to_thread(f, *a, **kw)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                msg = (str(e) or type(e).__name__).splitlines()[0][:160]
+                await b.send({"tool": {"id": call_id, "name": tool_name, "state": "error", "summary": msg}})
+                raise
+            first = (result if isinstance(result, str) else json.dumps(result, default=str)).strip().splitlines()
+            frame_tool = {"id": call_id, "name": tool_name, "state": "ok", "summary": (first[0][:120] if first else "")}
+            if result not in (None, "", [], {}):
+                frame_tool["output"] = _json_safe(result, 4000)
+            await b.send({"tool": frame_tool})
+            return result
+
+        return wrapper
+
+    return deco(fn) if fn is not None else deco
+
+
+# --------------------------------------------------------------------------------------
+# 4. The MCP tool the model calls
+# --------------------------------------------------------------------------------------
+
+UI_TOOL_DESCRIPTION = """Show something to the user in the chat UI. ONE call = ONE json; fill only what you have, leave the rest empty.
+
+status    one short line about what you are doing now ("Creating Next.js app (latest)…"). icon is optional.
+tool      announce a tool you use: {id, name, state:"running"} before, then the SAME id with state "ok" or "error" (+ summary) after.
+text      markdown to show (**bold**, ==highlight==, * lists, tables, [links](url), > [!TIP] callouts). It is appended to earlier text.
+table     {title, columns, rows}.   images [{url, alt, caption}].   links [{url, title, description}].
+artifact  a file or live page: {id, title, kind:"html"|"code"|"markdown", language, content}; reuse the id to update it.
+error     a visible error message.
+done      true ONLY on your very last call, when you are completely finished. Until then the user's input stays locked.
+"""
+
+UI_SYSTEM_PROMPT = """You talk to the user through the `ui_send` tool.
+- Start every task with ui_send(status="what you are about to do").
+- Before a real action call ui_send(tool={id,name,state:"running"}); afterwards the same id with state "ok" or "error". Tools that report themselves need no extra call.
+- Show results with text / table / images / links / artifact. Leave unused fields empty.
+- Your LAST ui_send call must have done=true (put the final answer in its `text`). Never set done=true earlier.
+"""
+
+
+def register_ui_tools(mcp: Any, bridge: Optional[UIBridge] = None, name: str = "ui_send") -> Callable:
+    """Register the `ui_send` tool on a FastMCP server (mcp.server.fastmcp or fastmcp)."""
+    b = bridge or get_bridge()
+
+    async def ui_send(
+        status: str = "",
+        icon: str = "",
+        tool: Optional[ToolInfo] = None,
+        text: str = "",
+        table: Optional[TableInfo] = None,
+        images: Optional[list[ImageInfo]] = None,
+        links: Optional[list[LinkInfo]] = None,
+        artifact: Optional[ArtifactInfo] = None,
+        error: str = "",
+        done: bool = False,
+    ) -> str:
+        frame = build_frame(
+            status=status, icon=icon, tool=tool, text=text, table=table, images=images,
+            links=links, artifact=artifact, error=error, done=done,
+        )
+        if not frame:
+            return "Nothing sent: every field was empty."
+        if b.cancelled and not done:
+            return "The user pressed Stop. Send a final ui_send with done=true and stop."
+        ok = await b.send(frame)
+        suffix = " Turn finished." if done else ""
+        return ("Sent." if ok else "Queued: the UI gateway is not connected yet.") + suffix
+
+    mcp.tool(name=name, description=UI_TOOL_DESCRIPTION)(ui_send)
+    return ui_send

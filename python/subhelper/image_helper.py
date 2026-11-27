@@ -1,0 +1,238 @@
+import json
+import logging
+import random
+import time
+import urllib.parse
+from dataclasses import dataclass, asdict
+from typing import List, Optional, Set
+
+from selenium import webdriver
+from selenium.common.exceptions import (
+    TimeoutException,
+    WebDriverException,
+    StaleElementReferenceException,
+)
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
+# Configure structured logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ImageResult:
+    image_url: str
+    thumbnail_url: Optional[str]
+    source_page_url: Optional[str]
+    title: Optional[str]
+    width: Optional[int]
+    height: Optional[int]
+
+
+class BingImageScraper:
+    BASE_URL = "https://www.bing.com/images/search"
+
+    def __init__(
+        self,
+        headless: bool = True,
+        proxy: Optional[str] = None,
+        timeout: int = 15,
+        user_agent: Optional[str] = None,
+    ):
+        self.timeout = timeout
+        self.options = Options()
+
+        if headless:
+            self.options.add_argument("--headless=new")
+
+        # Standard stability flags for Linux/Docker/Server environments
+        self.options.add_argument("--no-sandbox")
+        self.options.add_argument("--disable-dev-shm-usage")
+        self.options.add_argument("--disable-gpu")
+        self.options.add_argument("--window-size=1920,1080")
+        self.options.add_argument("--lang=en-US")
+
+        # Standard desktop User-Agent
+        ua = user_agent or (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        )
+        self.options.add_argument(f"user-agent={ua}")
+
+        if proxy:
+            self.options.add_argument(f"--proxy-server={proxy}")
+
+        self.driver: Optional[webdriver.Chrome] = None
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def start(self) -> None:
+        """Initializes the WebDriver instance."""
+        if self.driver is None:
+            logger.info("Starting Chrome WebDriver...")
+            self.driver = webdriver.Chrome(options=self.options)
+            self.driver.set_page_load_timeout(self.timeout)
+
+    def close(self) -> None:
+        """Safely quits the WebDriver instance."""
+        if self.driver:
+            logger.info("Closing Chrome WebDriver...")
+            try:
+                self.driver.quit()
+            except Exception as exc:
+                logger.warning(f"Error while closing driver: {exc}")
+            finally:
+                self.driver = None
+
+    def _human_delay(self, min_sec: float = 0.8, max_sec: float = 2.0) -> None:
+        time.sleep(random.uniform(min_sec, max_sec))
+
+    def _scroll_and_load(self, target_count: int, max_scrolls: int = 15) -> None:
+        """Scrolls down the page and clicks 'See more images' if present."""
+        last_height = self.driver.execute_script("return document.body.scrollHeight")
+        scrolls = 0
+
+        while scrolls < max_scrolls:
+            # Check current number of parsed cards
+            cards = self.driver.find_elements(By.CSS_SELECTOR, "a.iusc")
+            if len(cards) >= target_count:
+                break
+
+            # Scroll to bottom
+            self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            self._human_delay(1.0, 2.2)
+
+            # Click "See more images" button if Bing pauses infinite scroll
+            try:
+                load_more_btn = self.driver.find_element(By.CSS_SELECTOR, ".btn_seemore")
+                if load_more_btn.is_displayed():
+                    load_more_btn.click()
+                    self._human_delay(1.2, 2.5)
+            except Exception:
+                pass
+
+            new_height = self.driver.execute_script("return document.body.scrollHeight")
+            if new_height == last_height:
+                # End of results reached
+                break
+            last_height = new_height
+            scrolls += 1
+
+    def search(
+        self,
+        query: str,
+        max_results: int = 30,
+        safe_search: str = "Moderate",
+        retries: int = 2,
+    ) -> List[ImageResult]:
+        """
+        Searches Bing Images and returns structured ImageResult objects.
+        
+        :param query: Search keyword(s)
+        :param max_results: Maximum number of image links to return
+        :param safe_search: 'Off', 'Moderate', or 'Strict'
+        :param retries: Number of retry attempts on transient page failures
+        """
+        if not self.driver:
+            self.start()
+
+        params = {
+            "q": query,
+            "form": "HDRSC2",
+            "first": 1,
+            "adlt": safe_search.lower(),
+        }
+        search_url = f"{self.BASE_URL}?{urllib.parse.urlencode(params)}"
+
+        for attempt in range(1, retries + 2):
+            try:
+                logger.info(f"Fetching query '{query}' (Attempt {attempt})...")
+                self.driver.get(search_url)
+
+                # Wait until at least the first batch of image containers renders
+                WebDriverWait(self.driver, self.timeout).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, "a.iusc"))
+                )
+
+                self._scroll_and_load(target_count=max_results)
+                return self._extract_results(max_results)
+
+            except TimeoutException:
+                logger.warning(f"Timeout loading results for '{query}' on attempt {attempt}.")
+                if attempt > retries:
+                    raise
+                self._human_delay(2.0, 4.0)
+            except WebDriverException as exc:
+                logger.error(f"WebDriver error on attempt {attempt}: {exc}")
+                if attempt > retries:
+                    raise
+                self.close()
+                self.start()
+
+        return []
+
+    def _extract_results(self, max_results: int) -> List[ImageResult]:
+        """Extracts full-resolution URLs from the `m` JSON attribute on `a.iusc` nodes."""
+        results: List[ImageResult] = []
+        seen_urls: Set[str] = set()
+
+        elements = self.driver.find_elements(By.CSS_SELECTOR, "a.iusc")
+        logger.info(f"Found {len(elements)} candidate elements on page.")
+
+        for el in elements:
+            if len(results) >= max_results:
+                break
+
+            try:
+                raw_meta = el.get_attribute("m")
+                if not raw_meta:
+                    continue
+
+                meta = json.loads(raw_meta)
+                media_url = meta.get("murl")  # Direct full-resolution image URL
+
+                if not media_url or media_url in seen_urls:
+                    continue
+
+                seen_urls.add(media_url)
+                results.append(
+                    ImageResult(
+                        image_url=media_url,
+                        thumbnail_url=meta.get("turl"),
+                        source_page_url=meta.get("purl"),
+                        title=meta.get("t"),
+                        width=meta.get("mw"),
+                        height=meta.get("mh"),
+                    )
+                )
+            except (json.JSONDecodeError, StaleElementReferenceException):
+                continue
+
+        logger.info(f"Successfully extracted {len(results)} unique image URLs.")
+        return results
+
+
+# --- Example Usage ---
+if __name__ == "__main__":
+    search_query = "golden retriever puppy"
+
+    with BingImageScraper(headless=True) as scraper:
+        images = scraper.search(query=search_query, max_results=20)
+
+        # Return clean list of direct image URLs
+        image_links = [img.image_url for img in images]
+        print(json.dumps(image_links, indent=2))
+
+       

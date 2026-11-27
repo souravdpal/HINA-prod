@@ -1,0 +1,84 @@
+{
+  "mcpServers": {
+    "web-research": {
+      "enabled": true,
+      "ui": {
+        "label": "Web Research",
+        "description": "Search the web directly and show source links and images.",
+        "directMode": "search",
+        "hint": "@web-research followed by your search query"
+      },
+      "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
+      "args": ["/home/sourav/hina_v4/python/mcp_helper/search_mcp.py"],
+      "env": {}
+    },
+    "notion": {
+      "enabled": false,
+      "ui": {
+        "label": "Notion",
+        "description": "Connect to Notion (currently disabled).",
+        "hint": "Enable this server in mcp_servers.json to connect."
+      },
+      "command": "npx",
+      "args": ["-y", "@notionhq/notion-mcp-server"],
+      "env": {
+        "NOTION_TOKEN": "${NOTION_TOKEN}"
+      }
+    },
+    "github": {
+      "enabled": false,
+      "ui": {
+        "label": "GitHub",
+        "description": "Connect to GitHub (currently disabled).",
+        "hint": "Enable this server in mcp_servers.json to connect."
+      },
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+      }
+    },
+    "music": {
+      "enabled": true,
+      "ui": {
+        "label": "Music",
+        "description": "Play a track, pause, resume, or stop playback.",
+        "directMode": "music",
+        "hint": "@music followed by a song, artist, pause, resume, or stop"
+      },
+      "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
+      "args": ["/home/sourav/hina_v4/python/mcp_helper/music_mcp.py"],
+      "env": {
+        "YTMCP_COOKIES_BROWSER": "firefox"
+      }
+    },
+    "image-search": {
+      "enabled": true,
+      "ui": {
+        "label": "Image Search",
+        "description": "Search Bing Images and show a compact image gallery.",
+        "directMode": "images",
+        "hint": "@image-search followed by an image query"
+      },
+      "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
+      "args": ["/home/sourav/hina_v4/python/mcp_helper/image_mcp.py"],
+      "env": {}
+    },
+    "hina-ui": {
+      "enabled": true,
+      "ui": {
+        "label": "Hina UI",
+        "description": "Internal chat output bridge used by Hina.",
+        "hint": "This server is reserved for internal chat output."
+      },
+      "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
+      "args": [
+        "/home/sourav/hina_v4/python/mcp_helper/hina_ui_mcp.py"
+      ],
+      "env": {
+        "HINA_UI_WS": "ws://127.0.0.1:8787/agent",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}
