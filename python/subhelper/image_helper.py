@@ -102,16 +102,18 @@ class BingImageScraper:
     def _scroll_and_load(self, target_count: int, max_scrolls: int = 15) -> None:
         """Scrolls down the page and clicks 'See more images' if present."""
         last_height = self.driver.execute_script("return document.body.scrollHeight")
+        last_count = len(self.driver.find_elements(By.CSS_SELECTOR, "a.iusc"))
         scrolls = 0
+        stalled_rounds = 0
 
         while scrolls < max_scrolls:
-            # Check current number of parsed cards
             cards = self.driver.find_elements(By.CSS_SELECTOR, "a.iusc")
             if len(cards) >= target_count:
                 break
 
-            # Scroll to bottom
-            self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            # Bing lazy-loads more cards while the viewport moves, even when the
+            # document height stays constant for a few scrolls.
+            self.driver.execute_script("window.scrollBy(0, Math.max(window.innerHeight * 0.85, 600));")
             self._human_delay(1.0, 2.2)
 
             # Click "See more images" button if Bing pauses infinite scroll
@@ -124,10 +126,15 @@ class BingImageScraper:
                 pass
 
             new_height = self.driver.execute_script("return document.body.scrollHeight")
-            if new_height == last_height:
-                # End of results reached
+            new_count = len(self.driver.find_elements(By.CSS_SELECTOR, "a.iusc"))
+            if new_height <= last_height and new_count <= last_count:
+                stalled_rounds += 1
+            else:
+                stalled_rounds = 0
+            if stalled_rounds >= 3:
                 break
             last_height = new_height
+            last_count = new_count
             scrolls += 1
 
     def search(
@@ -201,7 +208,7 @@ class BingImageScraper:
                     continue
 
                 meta = json.loads(raw_meta)
-                media_url = meta.get("murl")  # Direct full-resolution image URL
+                media_url = meta.get("murl") or meta.get("turl")
 
                 if not media_url or media_url in seen_urls:
                     continue
@@ -235,4 +242,4 @@ if __name__ == "__main__":
         image_links = [img.image_url for img in images]
         print(json.dumps(image_links, indent=2))
 
-       
+

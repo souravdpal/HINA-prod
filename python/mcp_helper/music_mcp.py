@@ -1,8 +1,14 @@
 import json
 import re
+import sys
+from pathlib import Path
 
-from music_data import music_data
-from python.subhelper.yt_lister import list_youtube_tracks, search_and_refresh_cache
+PYTHON_DIR = Path(__file__).resolve().parent.parent
+if str(PYTHON_DIR) not in sys.path:
+    sys.path.insert(0, str(PYTHON_DIR))
+
+from mcp_helper.music_data import music_data
+from subhelper.yt_lister import list_youtube_tracks, search_and_refresh_cache
 
 try:
     from mcp.server.mcpserver import MCPServer as ServerClass

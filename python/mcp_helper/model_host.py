@@ -152,7 +152,7 @@ UI_UX_PROTOCOL = """
 2. **Never put JSON or `<tool_call>` markup inside `text`:** `text` must be pure, human-readable Markdown (`## Headings`, `- bullets`, `**bold**`). Never write `{"text": ...}`, literal `\\n` escapes, or `<tool_call>` tags inside `text`.
 3. **Send `links` and `images` as structured arrays, not raw dumps:**
   - `links`: list of `{"url": "https://...", "title": "Short Source Name"}` (omit `/goto` or broken URLs).
-  - `images`: list of `{"url": "https://...", "alt": "Short caption"}` (use clean results from `web_search` or `search_images`; keep to at most 4–5).
+  - `images`: list of `{"url": "https://...", "alt": "Short caption"}` (use clean results from `web_search` or `search_images`; for image searches return up to 20).
 4. **Do not dump raw tool JSON or internal file paths:** Summarize facts clearly in your own words; do not paste raw JSON blocks or `search_data/*.json` paths into `text`.
 5. **Single final emission:** Call `ui_send(..., done=True)` once your answer is ready. Avoid sending redundant duplicate status/text updates.
 6. **Avoid duplicate tool cards:** `web_search` and `read_website` report their own activity. Do not send `ui_send(tool=...)` for these tools; show their returned results directly.
@@ -1310,7 +1310,7 @@ def _normalize_links(raw_links: Any) -> List[Dict[str, str]]:
     return out[:6]
 
 
-def _normalize_images(raw_images: Any) -> List[Dict[str, str]]:
+def _normalize_images(raw_images: Any, limit: int = 4) -> List[Dict[str, str]]:
     if not isinstance(raw_images, list):
         return []
     out: List[Dict[str, str]] = []
@@ -1328,7 +1328,7 @@ def _normalize_images(raw_images: Any) -> List[Dict[str, str]]:
             continue
         seen.add(url)
         out.append({"url": url, "alt": alt})
-    return out[:4]
+    return out[:limit]
 
 
 def _normalize_ui_send_args(
@@ -1592,7 +1592,7 @@ def _compact_tool_observation(
                 "alt": str(item.get("alt") or item.get("title") or "Image result")[:180],
                 "source_page_url": str(item.get("source_page_url") or item.get("source_page") or "")[:500],
             })
-            if len(images) >= 4:
+            if len(images) >= 20:
                 break
         if images:
             observation["images"] = images
@@ -1654,13 +1654,8 @@ def _observation_assets(observations: List[Dict[str, Any]]) -> Tuple[List[Dict[s
     for observation in observations:
         links.extend(observation.get("links", []))
         images.extend(observation.get("images", []))
-        image_links = [
-            {"url": item.get("source_page_url"), "title": item.get("alt") or "Image source"}
-            for item in observation.get("images", [])
-            if isinstance(item, dict) and item.get("source_page_url")
-        ]
-        links.extend(image_links)
-    return _normalize_links(links), _normalize_images(images)
+    image_limit = 20 if any(item.get("tool") == "search_images" for item in observations) else 4
+    return _normalize_links(links), _normalize_images(images, image_limit)
 
 
 def _synthesis_prompt() -> str:
@@ -1708,6 +1703,13 @@ async def _synthesize_and_emit(
             " bullet points, and a Sources list."
         )
     links, images = _observation_assets(observations)
+    image_tool_was_used = any(item.get("tool") == "search_images" for item in observations)
+    if infer_image_query(user_request) or image_tool_was_used:
+        if images:
+            await bridge.emit(images=images[:20], done=True)
+        else:
+            await bridge.emit(text="No image results were returned.", done=True)
+        return
     evidence = {
         "observations": observations[:MAX_PLANNED_TOOL_CALLS],
         "evaluation": _evaluate_observations(user_request, observations),
@@ -1862,7 +1864,7 @@ def _fallback_plan(user_text: str, available_tools: set[str]) -> List[Dict[str, 
         steps.append({
             "purpose": "Find relevant images requested by the user.",
             "tool": "search_images",
-            "arguments": {"query": image_query, "max_results": 8, "safe_search": "Moderate"},
+            "arguments": {"query": image_query, "max_results": 20, "safe_search": "Moderate"},
         })
     if any(name in available_tools for name in {"play_music", "pause_music", "stop_music"}):
         command = user_text.strip()
@@ -2020,7 +2022,7 @@ async def _run_planned_agent_turn(
             if not re.match(r"^https?://", str(args.get("url") or ""), re.IGNORECASE):
                 continue
         elif name == "search_images":
-            args["max_results"] = _bounded_int(args.get("max_results"), 8, 1, 8)
+            args["max_results"] = _bounded_int(args.get("max_results"), 20, 1, 50)
         valid_steps.append({
             "purpose": str(step.get("purpose") or f"Complete the {name} step.")[:200],
             "tool": name,

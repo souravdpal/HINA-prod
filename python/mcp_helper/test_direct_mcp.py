@@ -31,7 +31,7 @@ class DirectMcpTests(unittest.TestCase):
     def test_image_search_maps_query_to_image_tool(self):
         self.assertEqual(
             resolve_direct_mcp_call("image-search", "mountain landscapes"),
-            ("search_images", {"query": "mountain landscapes", "max_results": 12, "safe_search": "Moderate"}),
+            ("search_images", {"query": "mountain landscapes", "max_results": 20, "safe_search": "Moderate"}),
         )
 
     def test_missing_image_query_can_be_recovered_from_user_request(self):

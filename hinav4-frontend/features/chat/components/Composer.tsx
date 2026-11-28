@@ -58,7 +58,7 @@ export function Composer({ phase, connection, onSubmit, onStop }: Props) {
         return await response.json() as McpServerCatalog;
       })
       .then((catalog) => {
-        if (active) setServers(catalog.servers);
+        if (active) setServers(Array.isArray(catalog?.servers) ? catalog.servers : []);
       })
       .catch((error: unknown) => {
         if (active) setCatalogError(error instanceof Error ? error.message : "Could not load MCP servers.");

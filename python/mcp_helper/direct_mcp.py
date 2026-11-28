@@ -143,7 +143,7 @@ def resolve_direct_mcp_call(
         return "web_search", {"query": query, "max_sources": 6, "max_images": 4}
 
     if server_name == "image-search" and DIRECT_MCP_MODES[server_name] == "images":
-        return "search_images", {"query": query, "max_results": 12, "safe_search": "Moderate"}
+        return "search_images", {"query": query, "max_results": 20, "safe_search": "Moderate"}
 
     if server_name == "music" and DIRECT_MCP_MODES[server_name] == "music":
         command = query.strip()
