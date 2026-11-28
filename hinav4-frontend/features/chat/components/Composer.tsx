@@ -1,23 +1,12 @@
 "use client";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
 import { ChevronRight, FileUp, Image as ImageIcon, Music2, Search, Send, Server, Square } from "lucide-react";
 import type { Connection, Phase } from "../state";
-
-interface McpServerOption {
-  name: string;
-  label: string;
-  description: string;
-  hint: string;
-  enabled: boolean;
-  direct: boolean;
-}
-
-interface McpServerCatalog {
-  servers: McpServerOption[];
-}
+import type { McpServerOption } from "../hooks/useMcpCatalog";
 
 interface Props {
-  phase: Phase; connection: Connection;
+  phase: Phase; connection: Connection; agentCount: number | null;
+  servers: McpServerOption[]; catalogLoading: boolean; catalogError: string;
   onSubmit: (text: string) => boolean; onStop: () => void;
 }
 
@@ -32,14 +21,11 @@ function getMention(text: string, cursor: number) {
 }
 
 /** Locked while phase != idle. Only a frame with done:true (reducer -> idle) unlocks it. */
-export function Composer({ phase, connection, onSubmit, onStop }: Props) {
+export function Composer({ phase, connection, agentCount, servers, catalogLoading, catalogError, onSubmit, onStop }: Props) {
   const [text, setText] = useState("");
   const [caretPosition, setCaretPosition] = useState(0);
   const [activeServerIndex, setActiveServerIndex] = useState(0);
   const [dismissedMention, setDismissedMention] = useState<string | null>(null);
-  const [servers, setServers] = useState<McpServerOption[]>([]);
-  const [catalogLoading, setCatalogLoading] = useState(true);
-  const [catalogError, setCatalogError] = useState("");
   const [fileStatus, setFileStatus] = useState("");
   const ta = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -52,25 +38,6 @@ export function Composer({ phase, connection, onSubmit, onStop }: Props) {
     : [];
   const selectableServers = matchingServers.filter((server) => server.enabled && server.direct);
   const selectedServerIndex = Math.min(activeServerIndex, Math.max(0, selectableServers.length - 1));
-
-  useEffect(() => {
-    let active = true;
-    fetch("/api/mcp-servers")
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`Could not load MCP servers (${response.status}).`);
-        return await response.json() as McpServerCatalog;
-      })
-      .then((catalog) => {
-        if (active) setServers(Array.isArray(catalog?.servers) ? catalog.servers : []);
-      })
-      .catch((error: unknown) => {
-        if (active) setCatalogError(error instanceof Error ? error.message : "Could not load MCP servers.");
-      })
-      .finally(() => {
-        if (active) setCatalogLoading(false);
-      });
-    return () => { active = false; };
-  }, []);
 
   const submit = () => {
     const t = text.trim();
@@ -143,7 +110,9 @@ export function Composer({ phase, connection, onSubmit, onStop }: Props) {
   const hint =
     phase === "stalled" ? "This is taking longer than usual. You can wait or stop and try again."
     : phase === "streaming" ? "Hina is working on your request…"
-    : connection !== "open" ? "Reconnecting to the server…"
+    : connection !== "open" ? "Hina is offline. Your draft stays here while the app reconnects."
+    : agentCount === 0 ? "The Python model host is offline. Your draft stays here until it reconnects."
+    : agentCount === null ? "Checking the model connection…"
     : "Enter to send · Shift+Enter for a new line · @ for direct MCP tools · /clear and /config are commands.";
 
   return (
@@ -218,7 +187,7 @@ export function Composer({ phase, connection, onSubmit, onStop }: Props) {
           {!locked && <button type="button" className="btn-upload" onClick={() => fileInput.current?.click()} aria-label="Upload PDF" title="Upload PDF"><FileUp size={16} /></button>}
           {locked
             ? <button type="button" className="btn-stop" onClick={onStop} aria-label="Stop"><Square size={15} fill="currentColor" /></button>
-            : <button type="button" className="btn-send" onClick={submit} disabled={!text.trim()} aria-label="Send"><Send size={16} /></button>}
+            : <button type="button" className="btn-send" onClick={submit} disabled={!text.trim() || connection !== "open" || agentCount === 0} aria-label="Send" title={connection !== "open" ? "Waiting for Hina to reconnect" : agentCount === 0 ? "Waiting for the model host" : "Send message"}><Send size={16} /></button>}
         </div>
         <p className="hint" data-warn={phase === "stalled"}>{fileStatus || hint}</p>
       </div>

@@ -14,14 +14,28 @@ HISTORY_DB = Path(__file__).resolve().parents[1] / "data" / "conversation_histor
 _TOKEN_RE = re.compile(r"[\w'-]{2,}", re.UNICODE)
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """Commit/rollback with the context manager, then release the DB handle."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def _connect() -> sqlite3.Connection:
     HISTORY_DB.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(HISTORY_DB, timeout=8)
+    db = sqlite3.connect(HISTORY_DB, timeout=8, factory=_ClosingConnection)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("""CREATE TABLE IF NOT EXISTS turns (
         id INTEGER PRIMARY KEY, user_text TEXT NOT NULL, assistant_text TEXT NOT NULL DEFAULT '',
-        created_at REAL NOT NULL)""")
+        created_at REAL NOT NULL, session_id TEXT NOT NULL DEFAULT '')""")
+    turn_columns = {row[1] for row in db.execute("PRAGMA table_info(turns)").fetchall()}
+    if "session_id" not in turn_columns:
+        db.execute("ALTER TABLE turns ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+    db.execute("CREATE INDEX IF NOT EXISTS turns_session_id_idx ON turns(session_id,id)")
     db.execute("""CREATE TABLE IF NOT EXISTS memories (
         id INTEGER PRIMARY KEY, content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL)""")
@@ -56,28 +70,34 @@ def _with_date(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def store_turn(user_text: str, assistant_text: str) -> None:
+def store_turn(user_text: str, assistant_text: str, session_id: str | None = None) -> None:
     user_text = user_text.strip()[:12_000]
     assistant_text = assistant_text.strip()[:16_000]
     if not user_text:
         return
     with _connect() as db:
         db.execute(
-            "INSERT INTO turns(user_text,assistant_text,created_at) VALUES(?,?,?)",
-            (user_text, assistant_text, time.time()),
+            "INSERT INTO turns(user_text,assistant_text,created_at,session_id) VALUES(?,?,?,?)",
+            (user_text, assistant_text, time.time(), (session_id or "")[:80]),
         )
 
 
-def recent_turns(limit: int = 2) -> list[dict[str, Any]]:
+def recent_turns(limit: int = 2, session_id: str | None = None) -> list[dict[str, Any]]:
     with _connect() as db:
-        rows = db.execute(
-            "SELECT id,user_text,assistant_text,created_at FROM turns ORDER BY id DESC LIMIT ?",
-            (max(1, min(4, limit)),),
-        ).fetchall()
+        if session_id:
+            rows = db.execute(
+                "SELECT id,user_text,assistant_text,created_at FROM turns WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                (session_id[:80], max(1, min(8, limit))),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT id,user_text,assistant_text,created_at FROM turns ORDER BY id DESC LIMIT ?",
+                (max(1, min(8, limit)),),
+            ).fetchall()
     return [_with_date(dict(row)) for row in reversed(rows)]
 
 
-def search_history(query: str, limit: int = 5) -> list[dict[str, Any]]:
+def search_history(query: str, limit: int = 5, session_id: str | None = None) -> list[dict[str, Any]]:
     terms = _terms(query)
     if not terms:
         return []
@@ -86,19 +106,31 @@ def search_history(query: str, limit: int = 5) -> list[dict[str, Any]]:
     with _connect() as db:
         match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
         try:
-            rows = db.execute(
+            sql = (
                 "SELECT t.id,t.user_text,t.assistant_text,t.created_at,bm25(turns_fts) AS rank "
                 "FROM turns_fts JOIN turns t ON t.id=turns_fts.rowid "
-                "WHERE turns_fts MATCH ? ORDER BY rank LIMIT 40", (match_query,),
-            ).fetchall()
+                "WHERE turns_fts MATCH ?"
+            )
+            params: tuple[Any, ...] = (match_query,)
+            if session_id:
+                sql += " AND t.session_id=?"
+                params += (session_id[:80],)
+            sql += " ORDER BY rank LIMIT 40"
+            rows = db.execute(sql, params).fetchall()
             for row in rows:
                 candidates[int(row["id"])] = dict(row)
         except sqlite3.OperationalError:
             pass
         # A bounded recent scan supplies fuzzy matches for misspellings and date phrases.
-        rows = db.execute(
-            "SELECT id,user_text,assistant_text,created_at FROM turns ORDER BY id DESC LIMIT 500"
-        ).fetchall()
+        if session_id:
+            rows = db.execute(
+                "SELECT id,user_text,assistant_text,created_at FROM turns WHERE session_id=? ORDER BY id DESC LIMIT 500",
+                (session_id[:80],),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT id,user_text,assistant_text,created_at FROM turns ORDER BY id DESC LIMIT 500"
+            ).fetchall()
         for row in rows:
             candidates.setdefault(int(row["id"]), dict(row))
 
@@ -145,9 +177,9 @@ def search_memories(query: str, limit: int = 5) -> list[dict[str, Any]]:
             return []
 
 
-def format_context(query: str) -> str:
-    recent = recent_turns(2)
-    relevant = search_history(query, 3) if len(_terms(query)) >= 2 else []
+def format_context(query: str, session_id: str | None = None) -> str:
+    recent = recent_turns(2, session_id=session_id)
+    relevant = search_history(query, 3, session_id=session_id) if len(_terms(query)) >= 2 else []
     recent_ids = {int(row["id"]) for row in recent}
     relevant = [row for row in relevant if int(row["id"]) not in recent_ids and row["score"] >= 0.28]
     chunks = []

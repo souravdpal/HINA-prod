@@ -19,6 +19,7 @@ export type MusicPlayerState = "loading" | "playing" | "paused" | "buffering" | 
 type Frame<T> = T & { done?: boolean };
 
 export type ServerEvent = Frame<
+  | { type: "gateway_status"; agentCount: number }
   | { type: "status"; id?: string; label: string; icon?: string }
   | { type: "music_playback"; state: MusicPlayerState; isPlaying?: boolean; positionSec?: number; durationSec?: number; updatedAt?: number; commandId?: number; videoId: string; title: string; url: string; artist?: string; errorMessage?: string; ytErrorCode?: number; yt_ui: "hidden" | "show"; tracks?: MusicTrack[]; queueIndex?: number; currentTime?: number; duration?: number; recommendations?: MusicTrack[] }
   | { type: "music_control_result"; ok: boolean; error?: string }
@@ -37,7 +38,7 @@ export type ServerEvent = Frame<
 
 /** browser -> server */
 export type ClientMessage =
-  | { type: "user_message"; id: string; text: string }
+  | { type: "user_message"; id: string; text: string; sessionId?: string }
   | { type: "music_control"; action: "next" | "previous" | "sync" | "play" | "search" | "recommendations"; videoId?: string; query?: string; offset?: number; limit?: number; append?: boolean }
   | { type: "music_state"; state: MusicPlayerState; videoId: string; commandId: number; currentTime: number; duration: number | null; errorMessage?: string; ytErrorCode?: number }
   | { type: "cancel" };

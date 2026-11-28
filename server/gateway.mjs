@@ -11,13 +11,17 @@
 //   * last agent disconnects mid-turn         -> error frame with done:true
 //   * duplicate bare {"done":true} after done -> swallowed
 //
-// Run:  npm i ws && node server/gateway.mjs
+// Local startup: run `npm run dev` in hinav4-frontend; its launcher starts this gateway.
+// Manual startup: run `node server/gateway.mjs` from the repository root.
 // Env:  PORT=8787  HOST=127.0.0.1  AGENT_TOKEN=secret (agent must connect with ?token=secret)
 import http from "node:http";
-import { WebSocketServer } from "ws";
+import { createRequire } from "node:module";
 
-const PORT = Number(process.env.PORT ?? 8787);
-const HOST = process.env.HOST ?? "127.0.0.1"; // keep loopback unless you set AGENT_TOKEN
+const require = createRequire(new URL("../hinav4-frontend/package.json", import.meta.url));
+const { WebSocketServer } = require("ws");
+
+const PORT = Number(process.env.HINA_GATEWAY_PORT ?? process.env.PORT ?? 8787);
+const HOST = process.env.HINA_GATEWAY_HOST ?? process.env.HOST ?? "127.0.0.1"; // keep loopback unless you set AGENT_TOKEN
 const TOKEN = process.env.AGENT_TOKEN ?? "";
 const MAX_UI_BYTES = 100_000;
 
@@ -38,6 +42,7 @@ const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 * 1024 });
 const OPEN = 1;
 const send = (ws, data) => { if (ws.readyState === OPEN) ws.send(typeof data === "string" ? data : JSON.stringify(data)); };
 const broadcast = (set, data) => { for (const ws of set) send(ws, data); };
+const broadcastAgentStatus = () => broadcast(ui, { type: "gateway_status", agentCount: agents.size });
 
 const frames = (raw) => {
   try { const j = JSON.parse(raw); return Array.isArray(j) ? j : [j]; } catch { return []; }
@@ -68,6 +73,7 @@ wss.on("connection", (ws, req) => {
   if (isAgent) {
     agents.add(ws);
     console.log(`[agent+] ${agents.size} connected`);
+    broadcastAgentStatus();
 
     ws.on("message", (data) => {
       const raw = data.toString();
@@ -80,6 +86,7 @@ wss.on("connection", (ws, req) => {
     ws.on("close", () => {
       agents.delete(ws);
       console.log(`[agent-] ${agents.size} connected`);
+      broadcastAgentStatus();
       if (agents.size === 0 && turnOpen) endTurnWithError("The model disconnected before it finished.");
     });
     return;
@@ -87,6 +94,7 @@ wss.on("connection", (ws, req) => {
 
   ui.add(ws);
   console.log(`[ui+] ${ui.size} connected`);
+  send(ws, { type: "gateway_status", agentCount: agents.size });
 
   ws.on("message", (data) => {
     const raw = data.toString();

@@ -4,7 +4,13 @@ import json
 import re
 from typing import Any, Dict, List
 
-from core.file_requests import infer_research_file_query, is_file_tool_request as _is_file_tool_request
+from core.file_requests import (
+    infer_research_file_query,
+    infer_research_pdf_query,
+    is_file_tool_request as _is_file_tool_request,
+    research_pdf_search_query,
+)
+from core.context_engine import is_contextual_followup, is_web_search_followup
 from direct_mcp import (
     infer_current_research_query,
     infer_image_query,
@@ -12,6 +18,14 @@ from direct_mcp import (
 )
 
 MAX_PLANNED_TOOL_CALLS = 4
+_WEBSITE_URL_RE = re.compile(
+    r"(?<![\w@])(?:https?://)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::\d{1,5})?(?:/[\w\-./?%&=#~:+,;@]*)?",
+    re.IGNORECASE,
+)
+_WEBSITE_INTENT_RE = re.compile(
+    r"\b(?:site|website|web\s*page|webpage|page|url|look(?:s|ing)?|inspect|review|check|analy[sz]e)\b",
+    re.IGNORECASE,
+)
 _MEMORY_REQUEST_RE = re.compile(
     r"\b(?:do you remember|do you recall|remember when|remember what|past chats?|previous(?:ly| chat| conversation)?|"
     r"prior conversation|last time|last week|last month|earlier conversation|old(?:er)? chat|chat history|conversation history|in our chats?|"
@@ -34,6 +48,35 @@ def is_memory_request(user_text: str) -> bool:
     return bool(_MEMORY_REQUEST_RE.search(user_text))
 
 
+def infer_website_url(user_text: str) -> str | None:
+    """Return a URL when the user asks Hina to inspect a named website."""
+    match = _WEBSITE_URL_RE.search(user_text or "")
+    if not match or not _WEBSITE_INTENT_RE.search(user_text):
+        return None
+    value = match.group(0).rstrip(".,!?;:)")
+    return value if value.lower().startswith(("http://", "https://")) else f"https://{value}"
+
+
+def infer_discussion_research_query(user_text: str) -> str | None:
+    """Turn casual questions about reception into a focused current search query."""
+    if not re.search(
+        r"\b(?:tell me more|what (?:did|do) people think|what people thought|what are people saying|opinions?|reception|"
+        r"how (?:did it go|has it gone|it gone|it went)|how was it received)\b",
+        user_text or "",
+        re.I,
+    ):
+        return None
+    topic = re.sub(r"^\s*(?:please\s+)?(?:tell me more about|tell me about|explain)\s+", "", user_text, flags=re.I)
+    topic = re.sub(r"^\s*what (?:did|do) people think (?:of|about)\s+", "", topic, flags=re.I)
+    topic = re.sub(r"^\s*what are people saying (?:about|of)\s+", "", topic, flags=re.I)
+    topic = re.sub(r"\b(?:what (?:did|do) people think|what people thought|how (?:did it go|has it gone|it gone|it went)|how was it received)\b.*$", "", topic, flags=re.I)
+    topic = re.sub(r"\b(?:opinions?|reception)\b", "", topic, flags=re.I)
+    topic = re.sub(r"\s+", " ", topic).strip(" .,!?:;-")
+    if not topic:
+        return None
+    return f"{topic} reception, reviews, and audience reactions"[:240]
+
+
 def _requested_memory_note(user_text: str) -> str | None:
     """Extract only a clear remember command, never a question about memory."""
     match = re.match(r"^\s*(?:please\s+)?remember\s+(?:that\s+)?(.+)$", user_text, re.I | re.S)
@@ -48,10 +91,14 @@ def _requested_memory_note(user_text: str) -> str | None:
 
 def _tool_request_needs_planning(user_text: str) -> bool:
     return bool(
-        infer_research_file_query(user_text)
+        is_contextual_followup(user_text)
+        or infer_research_file_query(user_text)
+        or infer_discussion_research_query(user_text)
+        or infer_research_pdf_query(user_text)
         or _is_file_tool_request(user_text)
         or is_memory_request(user_text)
         or _requested_memory_note(user_text)
+        or infer_website_url(user_text)
         or re.search(
             r"\b(?:search|research|look\s+up|browse|find|latest|recent|current|today|compare|"
             r"images?|photos?|pictures?|pics?|screenshots?|play|pause|resume|stop)\b",
@@ -63,14 +110,20 @@ def _tool_request_needs_planning(user_text: str) -> bool:
 
 def _likely_mcp_servers(user_text: str, configured_servers: List[str]) -> List[str]:
     requested: set[str] = set()
+    if is_web_search_followup(user_text):
+        requested.add("web-research")
+    elif is_contextual_followup(user_text):
+        requested.update(configured_servers)
     image_query = infer_image_query(user_text)
     if re.search(r"\b(?:images?|photos?|pictures?|pics?|screenshots?)\b", user_text, re.I):
         requested.add("image-search")
-    if infer_research_file_query(user_text) or infer_web_research_query(user_text) or re.search(
+    if infer_research_file_query(user_text) or infer_research_pdf_query(user_text) or infer_discussion_research_query(user_text) or infer_web_research_query(user_text) or re.search(
         r"\b(?:research|latest|recent|current|today|compare|news|interviews?|film|movie|laptop|price)\b",
         user_text,
         re.I,
     ):
+        requested.add("web-research")
+    if infer_website_url(user_text):
         requested.add("web-research")
     if image_query and infer_current_research_query(user_text, image_query):
         requested.add("web-research")
@@ -89,8 +142,11 @@ def _fallback_plan(user_text: str, available_tools: set[str]) -> List[Dict[str, 
     """Keep obvious search requests useful when a planner model is temporarily unavailable."""
     steps: List[Dict[str, Any]] = []
     file_query = infer_research_file_query(user_text)
-    web_query = infer_web_research_query(user_text)
+    pdf_query = infer_research_pdf_query(user_text)
+    discussion_query = infer_discussion_research_query(user_text)
+    web_query = research_pdf_search_query(pdf_query) if pdf_query else discussion_query or infer_web_research_query(user_text)
     image_query = infer_image_query(user_text)
+    website_url = infer_website_url(user_text)
     if image_query:
         current_query = infer_current_research_query(user_text, image_query)
         if current_query:
@@ -101,13 +157,28 @@ def _fallback_plan(user_text: str, available_tools: set[str]) -> List[Dict[str, 
         image_query = subject.strip(" .,!?:;") or None
     if file_query:
         web_query = file_query
+    elif pdf_query:
+        web_query = research_pdf_search_query(pdf_query)
+    elif website_url:
+        web_query = None
     elif not web_query and not image_query and re.search(r"\b(?:research|find|search|latest|recent|current|compare)\b", user_text, re.I):
         web_query = user_text.strip()
     if web_query and "web_search" in available_tools:
         steps.append({
             "purpose": "Find current, source-linked information for the request.",
             "tool": "web_search",
-            "arguments": {"query": web_query, "max_sources": 6, "max_images": 0, "fast": True},
+            "arguments": {
+                "query": web_query,
+                "max_sources": 8 if pdf_query else 6,
+                "max_images": 0,
+                "fast": not bool(pdf_query),
+            },
+        })
+    if website_url and "read_website" in available_tools:
+        steps.append({
+            "purpose": "Read the exact website the user asked about before commenting on its content or design.",
+            "tool": "read_website",
+            "arguments": {"url": website_url, "max_chars": 6500},
         })
     if image_query and "search_images" in available_tools:
         steps.append({
@@ -124,6 +195,21 @@ def _fallback_plan(user_text: str, available_tools: set[str]) -> List[Dict[str, 
             filename = re.search(r"([\w .-]+\.pdf)\b", user_text, re.I)
             if filename:
                 steps.append({"purpose": "Read the requested PDF.", "tool": "read_pdf", "arguments": {"filename": filename.group(1).strip()}})
+        elif re.search(r"\bpdf\b", user_text, re.I) and "create_pdf" in available_tools:
+            title = re.sub(r"\b(?:please|make|create|write|save|export|generate|build|a|an|the|pdf|me|for)\b", " ", user_text, flags=re.I)
+            title = re.sub(r"\s+", " ", title).strip(" .,!?:;") or "Conversation Notes"
+            slug = re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")[:48] or "conversation-notes"
+            steps.append({
+                "purpose": "Create a readable PDF from the current request and chat context.",
+                "tool": "create_pdf",
+                "arguments": {"filename": f"{slug}.pdf", "title": title[:120], "content": ""},
+            })
+        elif re.search(r"\b(?:html|webpage|website)\b", user_text, re.I) and "create_html_artifact" in available_tools:
+            steps.append({
+                "purpose": "Create the requested live HTML artifact.",
+                "tool": "create_html_artifact",
+                "arguments": {"title": "Interactive artifact", "html": ""},
+            })
     memory_text = _requested_memory_note(user_text)
     if memory_text and "save_memory_note" in available_tools:
         steps.append({"purpose": "Save the user's requested memory.", "tool": "save_memory_note", "arguments": {"content": memory_text[:1500]}})
@@ -158,9 +244,18 @@ def _planner_prompt(tool_catalog: List[Dict[str, Any]], skill_context: str = "")
         "You are Hina's task planner. Convert the request into the smallest set of concrete tool "
         "steps that can satisfy it. Cover every requested objective, use current search for current "
         "facts, and use image search when images are requested. Avoid duplicate or speculative calls. "
+        "When a user provides a website URL and asks about that site, call read_website on that exact URL before making claims. "
         f"Choose only tools in this catalog: {catalog}\n"
         + (f"Read these relevant server skills before choosing and calling tools:\n{skill_context}\n" if skill_context else "")
-        + "Return JSON only in this shape: {\"steps\":[{\"purpose\":\"short objective\","
-        "\"tool\":\"exact tool name\",\"arguments\":{}}]}. Use at most four steps. "
-        "Keep queries focused and arguments small. Do not call ui_send. Use file tools only when the user requests a file or artifact."
+        + "Return one JSON plan with this shape: {\"task_summary\":\"short objective\","
+        "\"inferred_context\":{\"topic\":\"...\",\"audience_or_owner\":\"...\",\"target_format\":\"...\",\"source\":\"user or recent_turn\"},"
+        "\"steps\":[{\"id\":\"step_1\",\"action\":\"short action\",\"purpose\":\"short objective\","
+        "\"tool\":\"exact tool name or null\",\"arguments\":{},\"input_from\":[],\"output_key\":\"step_1_result\"}]}. Use at most four tool steps. "
+        "Keep queries focused and arguments small. Do not call ui_send. Use file tools only when the user requests a file or artifact. "
+        "For create_html_artifact, provide the requested title and set html to an empty string; the code generator fills the source after planning. "
+        "For create_file, provide a safe filename and set text content to an empty string; the host generates the body after planning. "
+        "For a research-backed PDF, plan source-gathering steps first and do not call create_pdf; the PDF is prepared after evidence is collected. "
+        "For create_pdf, set content to an empty string; the host writes the final content from verified evidence or the active chat context. "
+        "Never put tool-call markup, intermediate search commands, or refusal text into file content. "
+        "For other generated code files, return the complete source, not an excerpt."
     )

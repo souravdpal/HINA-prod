@@ -8,3 +8,10 @@ __pycache__/
 **/music_data.db-shm
 **/music_data.db-wal
 **/conversation_history.sqlite3*
+
+# Runtime search caches, browser profiles, and generated deliverables
+**/search_data/
+**/outputs/
+**/artifacts/
+**/.chrome_profile/
+*.pdf

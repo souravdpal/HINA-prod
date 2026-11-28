@@ -49,6 +49,17 @@ def load_env_files() -> None:
     if groq_value and not os.getenv("api1"):
         os.environ["api1"] = groq_value
 
+    github_token = (
+        os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN")
+        or os.getenv("GITHUB_TOKEN")
+        or os.getenv("GITHUB_PAT")
+        or os.getenv("GH_TOKEN")
+    )
+    if github_token:
+        os.environ.setdefault("GITHUB_PAT", github_token)
+        os.environ.setdefault("GITHUB_TOKEN", github_token)
+        os.environ.setdefault("GITHUB_PERSONAL_ACCESS_TOKEN", github_token)
+
 
 def read_mcp_server_entries(config_path: Path = MCP_CONFIG_PATH) -> dict[str, Any]:
     if not config_path.exists():

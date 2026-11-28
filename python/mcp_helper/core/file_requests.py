@@ -32,6 +32,75 @@ def infer_research_file_query(user_text: str) -> str | None:
     return topic.strip(" ,.") or None
 
 
+def infer_research_pdf_query(user_text: str) -> str | None:
+    """Detect a current/research-backed PDF request and extract its subject."""
+    if not re.search(r"\bpdf\b", user_text, re.I) or not re.search(
+        r"\b(?:create|make|write|save|generate|export|build)\b", user_text, re.I
+    ):
+        return None
+    if not re.search(r"\b(?:find|search|research|latest|recent|new|newest|upcoming|current|20\d{2})\b", user_text, re.I):
+        return None
+    subject = re.sub(r"^\s*(?:(?:please|can you|could you|help me)\s+)*", "", user_text, flags=re.I)
+    subject = re.sub(
+        r"\b(?:create|make|write|save|generate|export|build)\s+(?:(?:me|a|an|the)\s+)*(?:pdf|\.pdf)\s*(?:of|about|on|for)?\s*",
+        "",
+        subject,
+        flags=re.I,
+    )
+    subject = re.sub(r"\b(?:as|in)\s+(?:a\s+)?pdf\b", "", subject, flags=re.I)
+    subject = re.sub(r"\b(?:please|thanks?)\b", "", subject, flags=re.I)
+    subject = re.sub(r"\bai\s*/\s*mli\b", "AI/ML", subject, flags=re.I)
+    subject = re.sub(r"(\bAI\s*/\s*ML\b)\s+mean$", r"\1", subject, flags=re.I)
+    subject = re.sub(r"\s+", " ", subject).strip(" .,!?:;-_")
+    return subject[:240] or None
+
+
+def infer_pdf_image_query(user_text: str) -> str | None:
+    """Extract a subject when the user asks for a PDF containing found images."""
+    if not re.search(r"\bpdf\b", user_text, re.I) or not re.search(
+        r"\b(?:images?|pics?|pictures?|photos?|photographs?)\b", user_text, re.I
+    ):
+        return None
+    match = re.search(
+        r"\b(?:images?|pics?|pictures?|photos?|photographs?)\s+(?:of|for)\s+(.+)",
+        user_text,
+        re.I,
+    )
+    if match:
+        subject = match.group(1)
+    else:
+        match = re.search(r"\b(?:with|containing|including|using)\s+(.+)", user_text, re.I)
+        subject = match.group(1) if match else user_text
+    subject = re.split(
+        r"\b(?:inside|in|as)\s+(?:the\s+|a\s+)?pdf\b|\bpdf\b|\b(?:and then|then)\b",
+        subject,
+        maxsplit=1,
+        flags=re.I,
+    )[0]
+    subject = re.sub(r"^\s*(?:(?:please|can you|could you|help me)\s+)*", "", subject, flags=re.I)
+    subject = re.sub(r"\b(?:please|thanks?)\b", "", subject, flags=re.I)
+    subject = re.sub(r"\s+", " ", subject).strip(" .,!?:;-_")
+    if not subject:
+        return None
+    return subject[:180]
+
+
+def research_pdf_search_query(topic: str) -> str:
+    """Expand short PDF topics into focused searches likely to return useful sources."""
+    cleaned = re.sub(r"\s+", " ", topic).strip()
+    year_match = re.search(r"\b20\d{2}\b", cleaned)
+    year = year_match.group(0) if year_match else ""
+    if re.search(r"\b(?:ai\s*/\s*ml|ai|ml|artificial intelligence|machine learning)\b", cleaned, re.I):
+        if re.search(r"\broadmap\b", cleaned, re.I):
+            return f"{year} AI ML learning roadmap skills curriculum machine learning deep learning generative AI MLOps courses".strip()
+        if re.search(r"\b(?:trend|developments?|releases?|industry|milestones?)\b", cleaned, re.I):
+            return f"{year} AI machine learning industry trends developments research model releases official reports".strip()
+        return f"{year} AI artificial intelligence machine learning research developments trends model releases roadmap official sources".strip()
+    if re.search(r"\b(?:sci[ -]?fi|science fiction)\b", cleaned, re.I):
+        return f"{year} sci-fi science fiction films movie release dates official studio announcements".strip()
+    return f"{cleaned} latest developments research roadmap official sources".strip()
+
+
 def requested_ext(user_text: str) -> str:
     match = re.search(r"\.(md|txt)\b", user_text or "", re.I)
     if match:

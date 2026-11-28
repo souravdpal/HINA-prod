@@ -5,6 +5,7 @@
       "ui": {
         "label": "Web Research",
         "description": "Search the web directly and show source links and images.",
+        "tools": ["web_search", "read_website"],
         "directMode": "search",
         "hint": "@web-research followed by your search query"
       },
@@ -14,11 +15,12 @@
       "env": {}
     },
     "notion": {
-      "enabled": false,
+      "enabled": true,
       "ui": {
         "label": "Notion",
-        "description": "Connect to Notion (currently disabled).",
-        "hint": "Enable this server in mcp_servers.json to connect."
+        "description": "Search, read, create, and update pages in your Notion workspace.",
+        "tools": ["API-post-search", "API-retrieve-a-page", "API-patch-page", "API-post-page"],
+        "hint": "Ask Hina to search, read, create, or update Notion pages (requires NOTION_TOKEN)."
       },
       "skillPath": "skills/notion.md",
       "command": "npx",
@@ -28,24 +30,40 @@
       }
     },
     "github": {
-      "enabled": false,
+      "enabled": true,
       "ui": {
         "label": "GitHub",
-        "description": "Connect to GitHub (currently disabled).",
-        "hint": "Enable this server in mcp_servers.json to connect."
+        "description": "Inspect repositories, code, issues, and pull requests on GitHub.",
+        "tools": ["search_repositories", "get_file_contents", "list_issues", "list_pull_requests", "create_issue"],
+        "hint": "Ask Hina to inspect repos, files, issues, or PRs on GitHub."
       },
       "skillPath": "skills/github.md",
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-github"],
       "env": {
-        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PAT}"
       }
+    },
+    "youtube": {
+      "enabled": true,
+      "ui": {
+        "label": "YouTube Finder",
+        "description": "Find the single best matching YouTube video for any query.",
+        "tools": ["yt_finder"],
+        "directMode": "youtube",
+        "hint": "@youtube followed by a video or topic query"
+      },
+      "skillPath": "skills/youtube.md",
+      "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
+      "args": ["/home/sourav/hina_v4/python/mcp_helper/youtube_mcp.py"],
+      "env": {}
     },
     "music": {
       "enabled": true,
       "ui": {
         "label": "Music",
         "description": "Play a track, pause, resume, or stop playback.",
+        "tools": ["play_music", "search_music", "get_recommendations", "get_top_tracks"],
         "directMode": "music",
         "hint": "@music followed by a song, artist, pause, resume, or stop"
       },
@@ -61,6 +79,7 @@
       "ui": {
         "label": "Image Search",
         "description": "Search Bing Images and show a compact image gallery.",
+        "tools": ["search_images"],
         "directMode": "images",
         "hint": "@image-search followed by an image query"
       },
@@ -74,6 +93,7 @@
       "ui": {
         "label": "Hina UI",
         "description": "Internal chat output bridge used by Hina.",
+        "tools": ["ui_send"],
         "hint": "This server is reserved for internal chat output."
       },
       "skillPath": "skills/ui-output.md",
@@ -90,12 +110,26 @@
       "enabled": true,
       "ui": {
         "label": "Files and artifacts",
-        "description": "Create and read files, PDFs, and ZIP archives.",
-        "hint": "Ask to create, read, or package a file."
+        "description": "Create and read files, code, PDFs, Office docs, images, and ZIP archives.",
+        "tools": ["create_file", "create_pdf", "create_zip", "create_html_artifact", "read_pdf", "read_any_file", "inspect_file"],
+        "hint": "Ask to create, read, or package any file."
       },
       "skillPath": "skills/files.md",
       "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
       "args": ["/home/sourav/hina_v4/python/mcp_helper/tools/file_tools.py"],
+      "env": {"HINA_UI_WS": "ws://127.0.0.1:8787/agent"}
+    },
+    "docker-sandbox": {
+      "enabled": true,
+      "ui": {
+        "label": "Docker Sandbox",
+        "description": "Run and test code inside an ephemeral Docker container that auto-destroys after each run.",
+        "tools": ["docker_run_test"],
+        "hint": "Ask Hina to test or run code inside a Docker container."
+      },
+      "skillPath": "skills/docker.md",
+      "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
+      "args": ["/home/sourav/hina_v4/python/mcp_helper/docker_mcp.py"],
       "env": {"HINA_UI_WS": "ws://127.0.0.1:8787/agent"}
     },
     "memory": {
@@ -103,6 +137,7 @@
       "ui": {
         "label": "Conversation memory",
         "description": "Search past conversations and save requested long-term memories.",
+        "tools": ["search_past_chats", "search_saved_memories", "save_memory_note"],
         "hint": "Ask about a past conversation, decision, or remembered preference."
       },
       "skillPath": "skills/memory.md",

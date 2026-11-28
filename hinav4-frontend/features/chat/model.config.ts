@@ -39,10 +39,14 @@ export interface ModelConfig {
   fences: Array<{ match: string; kind: ArtifactKind }>;
 }
 
+export function normalizeSocketUrl(url: string): string {
+  return url.replace(/^ws:\/\/localhost(?=[:/]|$)/i, "ws://127.0.0.1");
+}
+
 export const defaultConfig: ModelConfig = {
   name: "Hina.v4",
   protocol: {
-    socketUrl: process.env.NEXT_PUBLIC_CHAT_WS_URL ?? "ws://localhost:8787",
+    socketUrl: normalizeSocketUrl(process.env.NEXT_PUBLIC_CHAT_WS_URL ?? "ws://127.0.0.1:8787"),
     doneKey: "done",
     stallMs: 30000,
     reconnectMs: 2000,
@@ -56,6 +60,17 @@ export const defaultConfig: ModelConfig = {
   toolCalls: { collapseWhenDone: true, showArgs: true },
   canvas: { autoOpen: true },
   tools: {
+    read_skill: { label: "Skill Guide", icon: "FileText" },
+    bind_mcp_tools: { label: "Tool Access", icon: "Wrench" },
+    tool_catalog: { label: "Available Tools", icon: "Wrench" },
+    execution_plan: { label: "Execution Plan", icon: "Wrench" },
+    inspect_file: { label: "File Check", icon: "FileText" },
+    read_pdf: { label: "PDF Reader", icon: "FileText" },
+    create_pdf: { label: "PDF Creator", icon: "FileText" },
+    create_file: { label: "File Creator", icon: "FileText" },
+    create_zip: { label: "ZIP Creator", icon: "FileText" },
+    create_html_artifact: { label: "HTML Artifact", icon: "FileText" },
+    save_text_file: { label: "Text File", icon: "FileText" },
     web_search: { label: "Web Search", icon: "Globe" },
     read_file: { label: "File Reader", icon: "FileText" },
     run_code: { label: "Code Runner", icon: "Terminal" },

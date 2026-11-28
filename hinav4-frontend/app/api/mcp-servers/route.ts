@@ -9,6 +9,7 @@ interface ServerConfig {
     description?: string;
     hint?: string;
     directMode?: string;
+    tools?: string[];
   };
 }
 
@@ -39,6 +40,7 @@ export async function GET() {
       hint: config.ui?.hint ?? "",
       enabled: config.enabled !== false,
       direct: Boolean(config.ui?.directMode),
+      tools: Array.isArray(config.ui?.tools) ? config.ui.tools.filter((tool): tool is string => typeof tool === "string") : [],
     }));
 
     return NextResponse.json({ servers });

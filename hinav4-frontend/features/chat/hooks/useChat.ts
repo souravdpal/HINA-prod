@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import type { ModelConfig } from "../model.config";
 import type { MusicPlayerState, ServerEvent } from "../protocol";
-import { initialState, reducer, uid } from "../state";
+import { initialState, reducer, uid, type ChatState } from "../state";
 import { createChatSocket, type ChatSocket } from "../lib/socket";
 
 export function useChat(config: ModelConfig) {
@@ -30,7 +30,14 @@ export function useChat(config: ModelConfig) {
       config.protocol.socketUrl,
       {
         onStatus: (status) => dispatch({ type: "connection", status }),
-        onEvent: (event) => dispatch({ type: "event", event, doneKey: cfg.current.protocol.doneKey }),
+        onEvent: (event) => {
+          if (event.type === "gateway_status") {
+            const count = Number.isFinite(event.agentCount) ? Math.max(0, Math.floor(event.agentCount)) : null;
+            dispatch({ type: "agent_status", count });
+            return;
+          }
+          dispatch({ type: "event", event, doneKey: cfg.current.protocol.doneKey });
+        },
       },
       () => cfg.current.protocol,
     );
@@ -45,11 +52,11 @@ export function useChat(config: ModelConfig) {
     return () => clearTimeout(t);
   }, [state.phase, state.messages, config.protocol.stallMs]);
 
-  const send = useCallback((text: string) => {
+  const send = useCallback((text: string, sessionId?: string) => {
     const s = stateRef.current;
-    if (s.phase !== "idle" || s.connection !== "open" || !sock.current) return false;
+    if (s.phase !== "idle" || s.connection !== "open" || s.agentCount === 0 || !sock.current) return false;
     const id = uid();
-    if (!sock.current.send({ type: "user_message", id, text })) return false;
+    if (!sock.current.send({ type: "user_message", id, text, sessionId })) return false;
     dispatch({ type: "send", id, text });
     return true;
   }, []);
@@ -227,6 +234,9 @@ export function useChat(config: ModelConfig) {
   }, []);
 
   const clear = useCallback(() => dispatch({ type: "clear" }), []);
+  const restore = useCallback((messages: ChatState["messages"]) => dispatch({ type: "restore", messages }), []);
+  const setAgentCount = useCallback((count: number | null) => dispatch({ type: "agent_status", count }), []);
+  const reconnect = useCallback(() => sock.current?.reconnect() ?? false, []);
 
   /** Plays frames locally as if the server sent them (used by the playground). */
   const simulate = useCallback(async (frames: ServerEvent[], delay = 250) => {
@@ -243,6 +253,9 @@ export function useChat(config: ModelConfig) {
     send,
     stop,
     clear,
+    restore,
+    setAgentCount,
+    reconnect,
     simulate,
     controlMusic,
     searchMusic,

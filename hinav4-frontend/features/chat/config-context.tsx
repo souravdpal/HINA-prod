@@ -1,6 +1,6 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { defaultConfig, type ModelConfig } from "./model.config";
+import { defaultConfig, normalizeSocketUrl, type ModelConfig } from "./model.config";
 
 const KEY = "chat.modelConfig.v1";
 type Section = "protocol" | "features" | "markdown" | "toolCalls" | "canvas";
@@ -12,6 +12,10 @@ function merge(saved: Partial<ModelConfig>): ModelConfig {
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) continue;
     out[k] = DEEP.includes(k) ? { ...(base[k] as object), ...(v as object) } : v;
+  }
+  const protocol = out.protocol as ModelConfig["protocol"];
+  if (protocol && typeof protocol.socketUrl === "string") {
+    out.protocol = { ...protocol, socketUrl: normalizeSocketUrl(protocol.socketUrl) };
   }
   if (saved.name === "Assistant") out.name = defaultConfig.name;
   return out as unknown as ModelConfig;
@@ -29,7 +33,13 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [config, setConfig] = useState<ModelConfig>(defaultConfig);
 
   useEffect(() => {
-    try { const raw = localStorage.getItem(KEY); if (raw) setConfig(merge(JSON.parse(raw))); } catch { /* ignore */ }
+    const timer = window.setTimeout(() => {
+      try {
+        const raw = localStorage.getItem(KEY);
+        if (raw) setConfig(merge(JSON.parse(raw)));
+      } catch { /* ignore */ }
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   const save = (c: ModelConfig) => { try { localStorage.setItem(KEY, JSON.stringify(c)); } catch { /* ignore */ } };

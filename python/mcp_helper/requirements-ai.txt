@@ -3,4 +3,6 @@ cerebras_cloud_sdk
 microsoft-copilot-sdk
 pypdf
 reportlab
+Pillow
+selenium
 groq

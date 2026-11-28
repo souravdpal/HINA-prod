@@ -44,6 +44,7 @@ export interface ChatState {
   messages: Message[];
   phase: Phase;
   connection: Connection;
+  agentCount: number | null;
   musicPlayback: MusicPlayback | null;
   musicRecommendations: MusicTrack[];
   musicRecommendationsHasMore: boolean;
@@ -67,6 +68,8 @@ export type Action =
   | { type: "music_search_pending"; query: string; append?: boolean }
   | { type: "music_recommendations_pending" }
   | { type: "connection"; status: Connection }
+  | { type: "agent_status"; count: number | null }
+  | { type: "restore"; messages: Message[] }
   | { type: "stalled" }
   | { type: "stop" }
   | { type: "clear" };
@@ -75,6 +78,7 @@ export const initialState: ChatState = {
   messages: [],
   phase: "idle",
   connection: "connecting",
+  agentCount: null,
   musicPlayback: null,
   musicRecommendations: [],
   musicRecommendationsHasMore: true,
@@ -147,8 +151,10 @@ function applyEvent(msg: Message, ev: ServerEvent) {
   const last = parts[parts.length - 1];
   switch (ev.type) {
     case "status": {
-      const p: Part = { kind: "status", id: last?.kind === "status" ? last.id : ev.id ?? uid(), label: ev.label, icon: ev.icon };
-      if (last?.kind === "status") parts[parts.length - 1] = p; else parts.push(p);
+      const previous = parts.find((part) => part.kind === "status");
+      const next: Part[] = parts.filter((part) => part.kind !== "status");
+      next.push({ kind: "status", id: previous?.id ?? ev.id ?? uid(), label: ev.label, icon: ev.icon });
+      msg.parts = next;
       break;
     }
     case "text": {
@@ -263,7 +269,7 @@ export function reducer(state: ChatState, a: Action): ChatState {
         };
       }
 
-      let musicPlayback = state.musicPlayback;
+      const musicPlayback = state.musicPlayback;
       if (a.event.type === "music_playback") {
         if (state.musicPlayback?.updatedAt && a.event.updatedAt && a.event.updatedAt < state.musicPlayback.updatedAt) return state;
         if (a.event.state === "stopped") {
@@ -312,7 +318,10 @@ export function reducer(state: ChatState, a: Action): ChatState {
       const msg: Message = { ...last, parts: [...last.parts] };
       msgs[msgs.length - 1] = msg;
       applyEvent(msg, a.event);
-      if (finished) msg.done = true;
+      if (finished) {
+        msg.parts = msg.parts.filter((part) => part.kind !== "status");
+        msg.done = true;
+      }
       return {
         ...state,
         messages: msgs,
@@ -338,10 +347,25 @@ export function reducer(state: ChatState, a: Action): ChatState {
       };
     case "music_recommendations_pending":
       return { ...state, musicRecommendationsPending: true };
+    case "agent_status":
+      return { ...state, agentCount: a.count };
+    case "restore":
+      return {
+        ...state,
+        messages: a.messages.map((message) => ({
+          ...message,
+          done: true,
+          parts: message.parts.filter((part) => part.kind !== "status"),
+        })),
+        phase: "idle",
+        cancelled: false,
+      };
     case "stop":
     case "connection": {
       const lost = a.type === "connection" && a.status === "closed";
-      if (a.type === "connection" && !lost) return { ...state, connection: a.status };
+      if (a.type === "connection" && !lost) {
+        return { ...state, connection: a.status, agentCount: a.status === "connecting" ? null : state.agentCount };
+      }
       const msgs = [...state.messages];
       const last = msgs[msgs.length - 1];
       if (state.phase !== "idle" && last?.role === "assistant" && !last.done) {
@@ -360,6 +384,7 @@ export function reducer(state: ChatState, a: Action): ChatState {
       return {
         ...state, messages: msgs, phase: "idle",
         connection: lost ? "closed" : state.connection,
+        agentCount: lost ? null : state.agentCount,
         musicControlPending: lost || a.type === "stop" ? false : state.musicControlPending,
         musicSearchPending: lost || a.type === "stop" ? false : state.musicSearchPending,
         musicRecommendationsPending: lost || a.type === "stop" ? false : state.musicRecommendationsPending,
@@ -371,6 +396,7 @@ export function reducer(state: ChatState, a: Action): ChatState {
       return {
         ...initialState,
         connection: state.connection,
+        agentCount: state.agentCount,
         musicPlayback: state.musicPlayback,
         musicRecommendations: state.musicRecommendations,
         musicRecommendationsHasMore: state.musicRecommendationsHasMore,

@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 from hashlib import sha1
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
-from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup, FeatureNotFound, Tag
@@ -64,6 +64,7 @@ __all__ = [
     "ResearchResult",
     "GoogleBlockedError",
     "GoogleAIModeScraper",
+    "SeleniumSearchScraper",
     "research_web",
 ]
 
@@ -186,6 +187,7 @@ class ResearchResult:
     ai_mode_url: str = ""
     ai_mode_error: Optional[str] = None
     searxng_error: Optional[str] = None
+    browser_search_errors: Dict[str, str] = field(default_factory=dict)
     sources: List[SourceItem] = field(default_factory=list)
     images: List[ImageItem] = field(default_factory=list)
     top_passages: List[PassageItem] = field(default_factory=list)
@@ -359,6 +361,58 @@ def search_searxng(
     for e in final:
         e["engines"] = sorted(e["engines"])
     return final
+
+
+def _merge_web_search_results(
+    query: str,
+    result_sets: list[tuple[str, list[dict[str, Any]]]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Merge independent search providers, drop off-topic rows, and diversify domains."""
+    merged: dict[str, dict[str, Any]] = {}
+    for provider, batch in result_sets:
+        for rank, item in enumerate(batch, start=1):
+            url = str(item.get("url") or "").strip()
+            title = str(item.get("title") or "").strip()
+            snippet = str(item.get("snippet") or "").strip()
+            if not url or not title or not is_scrapable(url):
+                continue
+            if not SeleniumSearchScraper._relevant(query, title, snippet):
+                continue
+            key = normalize_url(url)
+            row = merged.get(key)
+            if row is None:
+                row = merged[key] = {
+                    "title": title,
+                    "url": url,
+                    "snippet": snippet,
+                    "engines": set(),
+                    "score": 0.0,
+                }
+            engines = item.get("engines") or [provider]
+            row["engines"].update(engine for engine in engines if engine)
+            if len(snippet) > len(row["snippet"]):
+                row["snippet"] = snippet
+            if not row["title"] or len(title) > len(row["title"]):
+                row["title"] = title
+            provider_score = item.get("score")
+            row["score"] += float(provider_score) if isinstance(provider_score, (int, float)) else 1.0 / (RRF_K + rank)
+
+    ranked = sorted(merged.values(), key=lambda item: item["score"], reverse=True)
+    selected: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    domain_counts: Counter[str] = Counter()
+    for item in ranked:
+        domain = domain_of(item["url"])
+        if domain_counts[domain] < 2:
+            domain_counts[domain] += 1
+            selected.append(item)
+        else:
+            deferred.append(item)
+    result = (selected + deferred)[:max(1, min(20, limit))]
+    for item in result:
+        item["engines"] = sorted(item["engines"])
+    return result
 
 
 def _is_valid_image_url(url: str, width: Optional[str] = None, height: Optional[str] = None) -> bool:
@@ -872,6 +926,166 @@ class GoogleAIModeScraper:
         return parsed
 
 
+class SeleniumSearchScraper:
+    """Collect ordinary result links from Bing or DuckDuckGo in an isolated browser."""
+
+    ENGINE_SPECS = {
+        "bing": {
+            "url": "https://www.bing.com/search?q={query}&setlang={hl}&cc={gl}",
+            "wait_selector": "li.b_algo",
+        },
+        "duckduckgo": {
+            "url": "https://html.duckduckgo.com/html/?q={query}&kl={gl}-{hl}",
+            "wait_selector": ".result",
+        },
+    }
+
+    def __init__(self, engine: str, timeout: int = 14) -> None:
+        if engine not in self.ENGINE_SPECS:
+            raise ValueError("Choose Bing or DuckDuckGo.")
+        self.engine = engine
+        self.timeout = timeout
+        self.last_error = ""
+
+    @staticmethod
+    def _resolved_url(href: str) -> str:
+        parsed = urlparse(href)
+        if parsed.hostname and parsed.hostname.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+            target = parse_qs(parsed.query).get("uddg", [""])[0]
+            return target or href
+        return href
+
+    @staticmethod
+    def _query_terms(query: str) -> list[str]:
+        normalized_query = re.sub(r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])", " ", query.casefold())
+        terms = [term for term in tokenize(normalized_query) if term not in STOPWORDS and term not in {"online", "search", "web"}]
+        if re.search(r"\b(?:thought|think|opinion|opinions|reaction|reactions|people|fans|players)\b", query, re.I):
+            terms.extend(("reception", "reaction", "review", "community"))
+        return list(dict.fromkeys(terms))
+
+    @classmethod
+    def _relevant(cls, query: str, title: str, snippet: str) -> bool:
+        terms = cls._query_terms(query)
+        if not terms:
+            return True
+        searchable = f"{title} {snippet}"
+        wants_opinions = bool(re.search(
+            r"\b(?:thought|think|opinion|opinions|reaction|reactions|reception|reviews?|fans?|players?)\b",
+            query,
+            re.I,
+        ))
+        if wants_opinions and not re.search(
+            r"\b(?:review|reception|reaction|discussion|player|fan|community|audience|critic|impressions?)\w*\b",
+            searchable,
+            re.I,
+        ):
+            return False
+        normalized_searchable = re.sub(
+            r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])", " ", searchable.casefold()
+        )
+        haystack = set(tokenize(normalized_searchable))
+        hits = sum(term in haystack for term in terms)
+        required = 1 if len(terms) <= 2 else 2
+        return hits >= required
+
+    def _parse_results(self, html: str, query: str, limit: int) -> list[dict[str, Any]]:
+        soup = BeautifulSoup(html, "html.parser")
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        if self.engine == "bing":
+            containers = soup.select("li.b_algo")
+            for container in containers:
+                anchor = container.select_one("h2 a[href]")
+                if not anchor:
+                    continue
+                url = self._resolved_url(str(anchor.get("href") or "").strip())
+                title = " ".join(anchor.get_text(" ", strip=True).split())
+                snippet_node = container.select_one(".b_caption p, .b_algoSlug, p")
+                snippet = " ".join(snippet_node.get_text(" ", strip=True).split()) if snippet_node else ""
+                self._append_result(results, seen, query, url, title, snippet, limit)
+        else:
+            for anchor in soup.select("a.result__a[href]"):
+                container = anchor.find_parent(class_=re.compile(r"result")) or anchor.parent
+                snippet_node = container.select_one(".result__snippet") if container else None
+                snippet = " ".join(snippet_node.get_text(" ", strip=True).split()) if snippet_node else ""
+                url = self._resolved_url(str(anchor.get("href") or "").strip())
+                title = " ".join(anchor.get_text(" ", strip=True).split())
+                self._append_result(results, seen, query, url, title, snippet, limit)
+        for rank, result in enumerate(results, start=1):
+            result["score"] = 1.0 / (RRF_K + rank)
+        return results
+
+    def _append_result(
+        self,
+        results: list[dict[str, Any]],
+        seen: set[str],
+        query: str,
+        url: str,
+        title: str,
+        snippet: str,
+        limit: int,
+    ) -> None:
+        if len(results) >= limit:
+            return
+        if not url or not title or not is_scrapable(url) or not self._relevant(query, title, snippet):
+            return
+        domain = domain_of(url)
+        if domain in {"bing.com", "duckduckgo.com", "google.com", "brave.com", "search.brave.com"}:
+            return
+        key = normalize_url(url)
+        if key in seen:
+            return
+        seen.add(key)
+        results.append({
+            "title": title[:240], "url": url, "snippet": snippet[:700],
+            "engines": [self.engine], "score": 0.0,
+        })
+        if len(results) >= limit:
+            return
+
+    def search(self, query: str, *, limit: int = 8, hl: str = "en", gl: str = "IN") -> list[dict[str, Any]]:
+        from selenium import webdriver
+        from selenium.common.exceptions import TimeoutException, WebDriverException
+        from selenium.webdriver.chrome.options import Options
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support import expected_conditions as EC
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        spec = self.ENGINE_SPECS[self.engine]
+        options = Options()
+        options.add_argument("--headless=new")
+        options.add_argument("--no-sandbox")
+        options.add_argument("--disable-dev-shm-usage")
+        options.add_argument("--disable-gpu")
+        options.add_argument("--window-size=1440,1000")
+        options.add_argument(f"--user-agent={DEFAULT_HEADERS['User-Agent']}")
+        driver = None
+        try:
+            driver = webdriver.Chrome(options=options)
+            driver.set_page_load_timeout(self.timeout)
+            try:
+                driver.get(spec["url"].format(query=quote_plus(query), hl=hl, gl=gl.lower()))
+            except TimeoutException:
+                pass
+            try:
+                WebDriverWait(driver, min(self.timeout, 8)).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, spec["wait_selector"]))
+                )
+            except TimeoutException:
+                pass
+            return self._parse_results(driver.page_source, query, max(1, min(12, limit)))
+        except (WebDriverException, OSError) as error:
+            self.last_error = f"{type(error).__name__}: {error}"[:300]
+            logger.info("%s Selenium search failed: %s", self.engine, error)
+            return []
+        finally:
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+
+
 # --------------------------------------------------------------------------- #
 # Unified One-Call Orchestrator
 # --------------------------------------------------------------------------- #
@@ -903,7 +1117,7 @@ def research_web(
     output_dir: Union[str, Path] = "./search_data",
 ) -> ResearchResult:
     """
-    Run unified web research (Google AI Mode + SearXNG web & image scraping + BM25)
+    Run unified web research (three parallel browser searches + SearXNG scraping + BM25)
     in one call, save `research-<uuid>.json`, and return a `ResearchResult`.
 
     Key capacity parameters:
@@ -923,6 +1137,9 @@ def research_web(
     searx_items: List[Dict[str, Any]] = []
     searx_img_items: List[Dict[str, Any]] = []
     searx_error: Optional[str] = None
+    bing_items: List[Dict[str, Any]] = []
+    duckduckgo_items: List[Dict[str, Any]] = []
+    browser_search_errors: Dict[str, str] = {}
 
     def _run_ai() -> None:
         nonlocal ai_data, ai_error
@@ -971,17 +1188,42 @@ def research_web(
         except Exception as exc:
             logger.debug("SearXNG image search skipped/failed: %s", exc)
 
-    # Run AI Mode and SearXNG discovery concurrently
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    def _run_browser_search(engine: str) -> None:
+        nonlocal bing_items, duckduckgo_items
+        try:
+            scraper = SeleniumSearchScraper(engine, timeout=14)
+            results = scraper.search(
+                query, limit=max(6, min(10, max_urls)), hl=hl, gl=gl,
+            )
+            if scraper.last_error:
+                browser_search_errors[engine] = scraper.last_error
+            if engine == "bing":
+                bing_items = results
+            else:
+                duckduckgo_items = results
+        except Exception as exc:
+            browser_search_errors[engine] = f"{type(exc).__name__}: {exc}"
+            logger.info("%s browser search failed: %s", engine, exc)
+
+    # Keep independent browser sessions isolated and run them alongside SearXNG.
+    with ThreadPoolExecutor(max_workers=5) as pool:
         futs = []
         if include_ai_mode:
             futs.append(pool.submit(_run_ai))
+        futs.append(pool.submit(_run_browser_search, "bing"))
+        futs.append(pool.submit(_run_browser_search, "duckduckgo"))
         if include_searxng and max_urls > 0:
             futs.append(pool.submit(_run_searx_general))
         if include_searxng and include_searxng_images and max_images > 0:
             futs.append(pool.submit(_run_searx_images))
         for f in as_completed(futs):
             f.result()
+
+    searx_items = _merge_web_search_results(
+        query,
+        [("searxng", searx_items), ("bing", bing_items), ("duckduckgo", duckduckgo_items)],
+        max_urls,
+    )
 
     # Scrape discovered web URLs concurrently
     scraped_pages: Dict[str, Dict[str, Any]] = {}
@@ -1006,6 +1248,8 @@ def research_web(
     # Merge & deduplicate sources (AI Mode + SearXNG) up to max_sources
     merged_sources: Dict[str, SourceItem] = {}
     for src in ai_data.get("sources", []):
+        if not SeleniumSearchScraper._relevant(query, src.title, src.snippet):
+            continue
         key = normalize_url(src.url)
         merged_sources[key] = src
 
@@ -1029,7 +1273,11 @@ def research_web(
                 engines=it["engines"],
             )
 
-    final_sources = list(merged_sources.values())[:max_sources]
+    final_sources = sorted(
+        merged_sources.values(),
+        key=lambda source: (source.origin == "both", source.score),
+        reverse=True,
+    )[:max_sources]
 
     # Merge & deduplicate images (SearXNG images + scraped page images) up to max_images
     merged_images: Dict[str, ImageItem] = {}
@@ -1078,6 +1326,7 @@ def research_web(
         ai_mode_url=ai_data.get("url", ""),
         ai_mode_error=ai_error,
         searxng_error=searx_error,
+        browser_search_errors=browser_search_errors,
         sources=final_sources,
         images=final_images,
         top_passages=top_passages,

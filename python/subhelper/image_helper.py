@@ -99,7 +99,7 @@ class BingImageScraper:
     def _human_delay(self, min_sec: float = 0.8, max_sec: float = 2.0) -> None:
         time.sleep(random.uniform(min_sec, max_sec))
 
-    def _scroll_and_load(self, target_count: int, max_scrolls: int = 15) -> None:
+    def _scroll_and_load(self, target_count: int, max_scrolls: int = 20) -> None:
         """Scrolls down the page and clicks 'See more images' if present."""
         last_height = self.driver.execute_script("return document.body.scrollHeight")
         last_count = len(self.driver.find_elements(By.CSS_SELECTOR, "a.iusc"))
@@ -131,7 +131,7 @@ class BingImageScraper:
                 stalled_rounds += 1
             else:
                 stalled_rounds = 0
-            if stalled_rounds >= 3:
+            if stalled_rounds >= 4:
                 break
             last_height = new_height
             last_count = new_count
@@ -163,32 +163,53 @@ class BingImageScraper:
         }
         search_url = f"{self.BASE_URL}?{urllib.parse.urlencode(params)}"
 
-        for attempt in range(1, retries + 2):
-            try:
-                logger.info(f"Fetching query '{query}' (Attempt {attempt})...")
-                self.driver.get(search_url)
-
-                # Wait until at least the first batch of image containers renders
-                WebDriverWait(self.driver, self.timeout).until(
-                    EC.presence_of_element_located((By.CSS_SELECTOR, "a.iusc"))
-                )
-
-                self._scroll_and_load(target_count=max_results)
-                return self._extract_results(max_results)
-
-            except TimeoutException:
-                logger.warning(f"Timeout loading results for '{query}' on attempt {attempt}.")
-                if attempt > retries:
-                    raise
-                self._human_delay(2.0, 4.0)
-            except WebDriverException as exc:
-                logger.error(f"WebDriver error on attempt {attempt}: {exc}")
-                if attempt > retries:
-                    raise
-                self.close()
-                self.start()
-
-        return []
+        collected: List[ImageResult] = []
+        seen_urls: Set[str] = set()
+        # Bing may expose only a small set of full-size URLs in the first result
+        # batch. Request its next result page when scrolling does not fill the
+        # requested gallery, then merge unique URLs up to the caller's limit.
+        page_stride = 35
+        page_size = 35
+        # The first result page often yields only 6–10 clean image URLs after
+        # duplicates and tracking thumbnails are removed, so fetch up to three
+        # distinct pages for a 20-image request.
+        page_count = 1 if max_results <= 8 else min(3, (max_results + 7) // 8)
+        for page in range(page_count):
+            page_params = dict(params)
+            page_params["first"] = 1 + page * page_stride
+            current_url = f"{self.BASE_URL}?{urllib.parse.urlencode(page_params)}"
+            for attempt in range(1, retries + 2):
+                try:
+                    logger.info("Fetching image result page %d for query '%s' (Attempt %d)...", page + 1, query, attempt)
+                    self.driver.get(current_url)
+                    WebDriverWait(self.driver, self.timeout).until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "a.iusc"))
+                    )
+                    remaining = max_results - len(collected)
+                    self._scroll_and_load(target_count=min(remaining, page_size))
+                    for result in self._extract_results(max_results):
+                        if result.image_url not in seen_urls:
+                            seen_urls.add(result.image_url)
+                            collected.append(result)
+                            if len(collected) >= max_results:
+                                return collected
+                    break
+                except TimeoutException:
+                    logger.warning("Timeout loading image results for '%s' page %d (attempt %d).", query, page + 1, attempt)
+                    if attempt > retries:
+                        if collected:
+                            return collected
+                        raise
+                    self._human_delay(2.0, 4.0)
+                except WebDriverException as exc:
+                    logger.error("WebDriver error on image page %d (attempt %d): %s", page + 1, attempt, exc)
+                    if attempt > retries:
+                        if collected:
+                            return collected
+                        raise
+                    self.close()
+                    self.start()
+        return collected
 
     def _extract_results(self, max_results: int) -> List[ImageResult]:
         """Extracts full-resolution URLs from the `m` JSON attribute on `a.iusc` nodes."""

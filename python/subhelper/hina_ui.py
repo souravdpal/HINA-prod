@@ -352,7 +352,13 @@ class UIBridge:
             if kind == "user_message":
                 if current and not current.done():
                     current.cancel()
-                current = asyncio.create_task(self._turn(handler, str(msg.get("text", ""))))
+                current = asyncio.create_task(
+                    self._turn(
+                        handler,
+                        str(msg.get("text", "")),
+                        str(msg.get("sessionId") or "")[:80],
+                    )
+                )
             elif kind == "cancel" and current and not current.done():
                 current.cancel()
             elif kind == "music_control" and music_control:
@@ -374,9 +380,20 @@ class UIBridge:
             elif kind == "music_state" and music_state:
                 await music_state(msg)
 
-    async def _turn(self, handler: Callable[[str], Awaitable[Any]], text: str) -> None:
+    async def _turn(self, handler: Callable[..., Awaitable[Any]], text: str, session_id: str = "") -> None:
         try:
-            await handler(text)
+            try:
+                signature = inspect.signature(handler)
+                accepts_session = "session_id" in signature.parameters or any(
+                    parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in signature.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_session = False
+            if accepts_session:
+                await handler(text, session_id=session_id)
+            else:
+                await handler(text)
         except asyncio.CancelledError:
             pass
         except Exception as e:

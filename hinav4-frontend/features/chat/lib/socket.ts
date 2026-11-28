@@ -3,7 +3,7 @@ import type { ModelConfig } from "../model.config";
 import type { Connection } from "../state";
 import { expandUnified } from "./unify";
 
-export interface ChatSocket { send: (m: ClientMessage) => boolean; close: () => void }
+export interface ChatSocket { send: (m: ClientMessage) => boolean; reconnect: () => boolean; close: () => void }
 
 /** A frame may be one JSON object, an array of objects, or NDJSON. Objects without `type` are unified frames. */
 export function parseFrame(raw: string, plainTextFallback: boolean, doneKey = "done"): ServerEvent[] {
@@ -31,27 +31,71 @@ export function createChatSocket(
   let ws: WebSocket | null = null;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let attempts = 0;
+  let retryImmediately = false;
 
   const connect = () => {
+    if (stopped) return;
     h.onStatus("connecting");
-    ws = new WebSocket(url);
-    ws.onopen = () => h.onStatus("open");
-    ws.onmessage = (m) => {
-      const p = getProtocol();
-      for (const e of parseFrame(String(m.data), p.plainTextFallback, p.doneKey)) h.onEvent(e);
-    };
-    ws.onclose = () => {
+    try {
+      const current = new WebSocket(url);
+      ws = current;
+      current.onopen = () => {
+        attempts = 0;
+        clearTimeout(timer);
+        h.onStatus("open");
+      };
+      current.onmessage = (m) => {
+        const p = getProtocol();
+        for (const e of parseFrame(String(m.data), p.plainTextFallback, p.doneKey)) h.onEvent(e);
+      };
+      current.onclose = () => {
+        if (ws !== current) return;
+        h.onStatus("closed");
+        if (!stopped) {
+          const base = Math.max(500, getProtocol().reconnectMs);
+          const delay = retryImmediately ? 0 : Math.min(12_000, base * (2 ** Math.min(attempts, 4)));
+          retryImmediately = false;
+          attempts += 1;
+          timer = setTimeout(connect, delay);
+        }
+      };
+      current.onerror = () => {
+        if (current.readyState < WebSocket.CLOSING) current.close();
+      };
+    } catch {
       h.onStatus("closed");
-      if (!stopped) timer = setTimeout(connect, getProtocol().reconnectMs);
-    };
-    ws.onerror = () => ws?.close();
+      if (!stopped) {
+        const base = Math.max(500, getProtocol().reconnectMs);
+        const delay = Math.min(12_000, base * (2 ** Math.min(attempts, 4)));
+        attempts += 1;
+        timer = setTimeout(connect, delay);
+      }
+    }
   };
   connect();
 
   return {
     send: (msg) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-      ws.send(JSON.stringify(msg));
+      try {
+        ws.send(JSON.stringify(msg));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    reconnect: () => {
+      if (stopped) return false;
+      clearTimeout(timer);
+      attempts = 0;
+      if (ws && ws.readyState < WebSocket.CLOSING) {
+        retryImmediately = true;
+        ws.close();
+      } else {
+        retryImmediately = false;
+        connect();
+      }
       return true;
     },
     close: () => { stopped = true; clearTimeout(timer); ws?.close(); },

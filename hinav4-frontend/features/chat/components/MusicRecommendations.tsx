@@ -1,6 +1,6 @@
 "use client";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Headphones, Loader2, Play, Search, Sparkles, X } from "lucide-react";
+import { ChevronDown, Headphones, Loader2, Play, Search, Sparkles, X } from "lucide-react";
 import { useMusicPlayback } from "../music-context";
 import type { MusicTrack } from "../protocol";
 
@@ -189,34 +189,47 @@ export function MusicRecommendations({
   const [cachedTracks, setCachedTracks] = useState<CachedTrack[]>([]);
   const [nowMs, setNowMs] = useState(0);
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+  const [collapsed, setCollapsed] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    setNowMs(Date.now());
-    setCues(readCues());
-    setCachedTracks(readTrackCache());
+    const frame = window.requestAnimationFrame(() => {
+      setNowMs(Date.now());
+      setCues(readCues());
+      setCachedTracks(readTrackCache());
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   useEffect(() => {
     if (!tracks.length) return;
-    setNowMs(Date.now());
-    setCachedTracks(mergeIntoTrackCache(tracks));
+    const frame = window.requestAnimationFrame(() => {
+      setNowMs(Date.now());
+      setCachedTracks(mergeIntoTrackCache(tracks));
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [tracks]);
 
   useEffect(() => {
     if (!playback?.tracks?.length) return;
-    setCachedTracks(mergeIntoTrackCache(playback.tracks, playback.title));
+    const frame = window.requestAnimationFrame(() => setCachedTracks(mergeIntoTrackCache(playback.tracks, playback.title)));
+    return () => window.cancelAnimationFrame(frame);
   }, [playback?.tracks, playback?.title]);
 
   useEffect(() => {
     if (!searchResults.length) return;
-    setNowMs(Date.now());
-    setCachedTracks(mergeIntoTrackCache(searchResults, activeSearch || undefined));
+    const frame = window.requestAnimationFrame(() => {
+      setNowMs(Date.now());
+      setCachedTracks(mergeIntoTrackCache(searchResults, activeSearch || undefined));
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [searchResults, activeSearch]);
 
   useEffect(() => {
-    if (!pending) setSwitchingId(null);
+    if (pending) return;
+    const frame = window.requestAnimationFrame(() => setSwitchingId(null));
+    return () => window.cancelAnimationFrame(frame);
   }, [pending, tracks]);
 
   useEffect(() => {
@@ -428,11 +441,15 @@ export function MusicRecommendations({
 
   return (
     <section className="sidebar-music" aria-labelledby="sidebar-music-title">
-      <div className="sidebar-section-label sidebar-music-heading" id="sidebar-music-title">
-        <Sparkles size={12} aria-hidden />
-        <span>{activeSearch ? `Mix · ${activeSearch}` : "For you"}</span>
+      <div className="sidebar-music-heading" id="sidebar-music-title">
+        <button type="button" className="sidebar-music-heading-toggle" aria-expanded={!collapsed} onClick={() => setCollapsed((value) => !value)}>
+          <span><Sparkles size={13} aria-hidden /><strong>{activeSearch ? "Search results" : "For you"}</strong></span>
+          {allDedupedTracks.length > 0 && <small>{allDedupedTracks.length}</small>}
+          <ChevronDown size={14} aria-hidden />
+        </button>
       </div>
 
+      {!collapsed && <div className="sidebar-music-content">
       <form className="sidebar-music-search" onSubmit={handleSearchSubmit} role="search" aria-label="Search music recommendations">
         <Search size={12} className="sidebar-music-search-icon" aria-hidden />
         <input
@@ -528,6 +545,7 @@ export function MusicRecommendations({
               : null}
         </p>
       )}
+      </div>}
     </section>
   );
 }
