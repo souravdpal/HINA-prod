@@ -1,0 +1,9 @@
+# Local credentials and generated music state
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+**/music_data.db
+**/music_data.db-shm
+**/music_data.db-wal

@@ -339,6 +339,7 @@ class UIBridge:
         handler: Callable[[str], Awaitable[Any]],
         *,
         music_control: Optional[Callable[..., Awaitable[Any]]] = None,
+        music_state: Optional[Callable[[dict], Awaitable[Any]]] = None,
     ) -> None:
         """
         Run forever:   await bridge.serve(my_handler)
@@ -358,8 +359,20 @@ class UIBridge:
                 action = str(msg.get("action", ""))
                 if action in {"seek", "play"}:
                     await music_control(action, msg.get("position"), msg.get("videoId"))
+                elif action in {"search", "recommendations"}:
+                    await music_control(
+                        action,
+                        msg.get("position"),
+                        msg.get("videoId"),
+                        query=msg.get("query"),
+                        offset=msg.get("offset"),
+                        limit=msg.get("limit"),
+                        append=msg.get("append"),
+                    )
                 else:
                     await music_control(action)
+            elif kind == "music_state" and music_state:
+                await music_state(msg)
 
     async def _turn(self, handler: Callable[[str], Awaitable[Any]], text: str) -> None:
         try:

@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import type { ModelConfig } from "../model.config";
-import type { ServerEvent } from "../protocol";
+import type { MusicPlayerState, ServerEvent } from "../protocol";
 import { initialState, reducer, uid } from "../state";
 import { createChatSocket, type ChatSocket } from "../lib/socket";
 
@@ -10,17 +10,13 @@ export function useChat(config: ModelConfig) {
   const cfg = useRef(config);
   const stateRef = useRef(state);
   const sock = useRef<ChatSocket | null>(null);
-  const hasMusicPlayback = state.musicPlayback !== null;
-
+  const searchAbortRef = useRef<AbortController | null>(null);
   useEffect(() => { cfg.current = config; stateRef.current = state; });
 
   useEffect(() => {
     if (state.connection !== "open") return;
-    const sync = () => sock.current?.send({ type: "music_control", action: "sync" });
-    sync();
-    const timer = window.setInterval(sync, hasMusicPlayback ? 4000 : 5000);
-    return () => window.clearInterval(timer);
-  }, [state.connection, hasMusicPlayback]);
+    sock.current?.send({ type: "music_control", action: "sync" });
+  }, [state.connection]);
 
   useEffect(() => {
     if (!state.musicControlPending) return;
@@ -58,13 +54,172 @@ export function useChat(config: ModelConfig) {
     return true;
   }, []);
 
-  const controlMusic = useCallback((action: "pause" | "resume" | "stop" | "next" | "previous" | "seek" | "play", position?: number, videoId?: string) => {
+  const controlMusic = useCallback((action: "next" | "previous" | "play", videoId?: string) => {
     const s = stateRef.current;
     if (s.connection !== "open" || s.musicControlPending || !sock.current) return false;
-    if (!sock.current.send({ type: "music_control", action, position, videoId })) return false;
+    if (!sock.current.send({ type: "music_control", action, videoId })) return false;
     dispatch({ type: "music_control_pending" });
     return true;
   }, []);
+
+  const searchMusic = useCallback((
+    query: string,
+    options?: { offset?: number; limit?: number; append?: boolean },
+  ) => {
+    const cleaned = query.trim().replace(/\s+/g, " ");
+    const s = stateRef.current;
+    if (!cleaned) return false;
+    const offset = Math.max(0, options?.offset ?? 0);
+    const limit = Math.max(1, Math.min(30, options?.limit ?? 15));
+    const append = Boolean(options?.append) && offset > 0;
+    if (append && s.musicSearchPending) return false;
+
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    const timeoutId = window.setTimeout(() => controller.abort(), 16000);
+
+    dispatch({ type: "music_search_pending", query: cleaned, append });
+
+    void fetch("/api/music/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        mode: "search",
+        query: cleaned,
+        offset,
+        limit,
+      }),
+    })
+      .then(async (res) => {
+        const data = (await res.json().catch(() => ({}))) as {
+          query?: string;
+          tracks?: ServerEvent extends never ? never : unknown[];
+          recommendations?: unknown[];
+          offset?: number;
+          hasMore?: boolean;
+          error?: string;
+        };
+        if (!res.ok && !Array.isArray(data.tracks)) {
+          throw new Error(data.error || `Search failed (${res.status})`);
+        }
+        dispatch({
+          type: "event",
+          event: {
+            type: "music_search_result",
+            query: data.query ?? cleaned,
+            tracks: Array.isArray(data.tracks) ? (data.tracks as never[]) : [],
+            recommendations: Array.isArray(data.recommendations) ? (data.recommendations as never[]) : undefined,
+            offset: data.offset ?? offset,
+            hasMore: Boolean(data.hasMore),
+            append,
+            error: data.error,
+          },
+          doneKey: cfg.current.protocol.doneKey,
+        });
+      })
+      .catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          dispatch({
+            type: "event",
+            event: {
+              type: "music_search_result",
+              query: cleaned,
+              tracks: [],
+              hasMore: false,
+              append,
+              error: "Music search timed out. Showing cached matches.",
+            },
+            doneKey: cfg.current.protocol.doneKey,
+          });
+          return;
+        }
+        const message = error instanceof Error ? error.message : "Music search failed.";
+        dispatch({
+          type: "event",
+          event: {
+            type: "music_search_result",
+            query: cleaned,
+            tracks: [],
+            hasMore: false,
+            append,
+            error: message,
+          },
+          doneKey: cfg.current.protocol.doneKey,
+        });
+      })
+      .finally(() => {
+        window.clearTimeout(timeoutId);
+      });
+
+    return true;
+  }, []);
+
+  const loadMoreRecommendations = useCallback((offset: number, limit = 15) => {
+    const s = stateRef.current;
+    if (s.musicRecommendationsPending) return false;
+    const safeOffset = Math.max(0, offset);
+    const safeLimit = Math.max(1, Math.min(30, limit));
+    dispatch({ type: "music_recommendations_pending" });
+
+    void fetch("/api/music/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "recommendations",
+        offset: safeOffset,
+        limit: safeLimit,
+        currentTitle: s.musicPlayback?.title ?? "",
+        currentArtist: s.musicPlayback?.artist ?? "",
+      }),
+    })
+      .then(async (res) => {
+        const data = (await res.json().catch(() => ({}))) as {
+          tracks?: unknown[];
+          offset?: number;
+          hasMore?: boolean;
+          error?: string;
+        };
+        dispatch({
+          type: "event",
+          event: {
+            type: "music_recommendations_result",
+            tracks: Array.isArray(data.tracks) ? (data.tracks as never[]) : [],
+            offset: data.offset ?? safeOffset,
+            hasMore: Boolean(data.hasMore),
+            append: true,
+            error: data.error,
+          },
+          doneKey: cfg.current.protocol.doneKey,
+        });
+      })
+      .catch(() => {
+        dispatch({
+          type: "event",
+          event: {
+            type: "music_recommendations_result",
+            tracks: [],
+            offset: safeOffset,
+            hasMore: false,
+            append: true,
+          },
+          doneKey: cfg.current.protocol.doneKey,
+        });
+      });
+
+    return true;
+  }, []);
+
+  const reportMusicState = useCallback((snapshot: {
+    state: MusicPlayerState;
+    videoId: string;
+    commandId: number;
+    currentTime: number;
+    duration: number | null;
+    errorMessage?: string;
+    ytErrorCode?: number;
+  }) => sock.current?.send({ type: "music_state", ...snapshot }) ?? false, []);
 
   const stop = useCallback(() => {
     sock.current?.send({ type: "cancel" });
@@ -83,5 +238,15 @@ export function useChat(config: ModelConfig) {
     }
   }, []);
 
-  return { state, send, stop, clear, simulate, controlMusic };
+  return {
+    state,
+    send,
+    stop,
+    clear,
+    simulate,
+    controlMusic,
+    searchMusic,
+    loadMoreRecommendations,
+    reportMusicState,
+  };
 }

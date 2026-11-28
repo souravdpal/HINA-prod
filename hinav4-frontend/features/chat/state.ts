@@ -1,4 +1,4 @@
-import type { ArtifactKind, LinkItem, MusicTrack, ServerEvent } from "./protocol";
+import type { ArtifactKind, LinkItem, MusicPlayerState, MusicTrack, ServerEvent } from "./protocol";
 import { isDone } from "./protocol";
 
 export type Part =
@@ -20,7 +20,8 @@ export interface Message {
 }
 
 export interface MusicPlayback {
-  state: "playing" | "paused";
+  state: Exclude<MusicPlayerState, "stopped" | "ended">;
+  commandId: number;
   videoId: string;
   title: string;
   url: string;
@@ -29,6 +30,9 @@ export interface MusicPlayback {
   queueIndex: number;
   currentTime: number;
   duration: number | null;
+  errorMessage?: string;
+  ytErrorCode?: number;
+  updatedAt?: number;
   yt_ui: "hidden" | "show";
 }
 
@@ -42,6 +46,13 @@ export interface ChatState {
   connection: Connection;
   musicPlayback: MusicPlayback | null;
   musicRecommendations: MusicTrack[];
+  musicRecommendationsHasMore: boolean;
+  musicRecommendationsPending: boolean;
+  musicSearchQuery: string;
+  musicSearchResults: MusicTrack[];
+  musicSearchHasMore: boolean;
+  musicSearchPending: boolean;
+  musicSearchError: string | null;
   musicControlPending: boolean;
   musicControlError: string | null;
   /** after Stop: swallow late frames until the server's done:true */
@@ -53,6 +64,8 @@ export type Action =
   | { type: "event"; event: ServerEvent; doneKey: string }
   | { type: "music_control_pending" }
   | { type: "music_control_timeout" }
+  | { type: "music_search_pending"; query: string; append?: boolean }
+  | { type: "music_recommendations_pending" }
   | { type: "connection"; status: Connection }
   | { type: "stalled" }
   | { type: "stop" }
@@ -64,6 +77,13 @@ export const initialState: ChatState = {
   connection: "connecting",
   musicPlayback: null,
   musicRecommendations: [],
+  musicRecommendationsHasMore: true,
+  musicRecommendationsPending: false,
+  musicSearchQuery: "",
+  musicSearchResults: [],
+  musicSearchHasMore: false,
+  musicSearchPending: false,
+  musicSearchError: null,
   musicControlPending: false,
   musicControlError: null,
   cancelled: false,
@@ -85,41 +105,6 @@ function isToolFailure(value: unknown): boolean {
   }
   return typeof value === "object" && value !== null && !Array.isArray(value)
     && typeof (value as Record<string, unknown>).error === "string";
-}
-
-function musicQueue(value: unknown): MusicTrack[] | undefined {
-  let parsed = value;
-  for (let attempt = 0; attempt < 2 && typeof parsed === "string"; attempt++) {
-    try {
-      parsed = JSON.parse(parsed);
-    } catch {
-      return undefined;
-    }
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-  const payload = parsed as Record<string, unknown>;
-  if (payload.hina_music_queue !== true || !Array.isArray(payload.tracks)) return undefined;
-
-  const tracks = payload.tracks.flatMap((item): MusicTrack[] => {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
-    const track = item as Record<string, unknown>;
-    if (
-      typeof track.videoId !== "string"
-      || !/^[A-Za-z0-9_-]{11}$/.test(track.videoId)
-      || typeof track.title !== "string"
-      || !track.title.trim()
-      || typeof track.url !== "string"
-      || !track.url.startsWith("https://www.youtube.com/watch?v=")
-    ) return [];
-    return [{
-      videoId: track.videoId,
-      title: track.title.trim(),
-      url: track.url,
-      ...(typeof track.artist === "string" && track.artist.trim() ? { artist: track.artist.trim() } : {}),
-      ...(typeof track.duration === "number" && Number.isFinite(track.duration) && track.duration > 0 ? { duration: track.duration } : {}),
-    }];
-  });
-  return tracks.length ? tracks : undefined;
 }
 
 function validMusicTracks(value: unknown): MusicTrack[] {
@@ -145,6 +130,18 @@ function validMusicTracks(value: unknown): MusicTrack[] {
   });
 }
 
+function mergeUniqueTracks(existing: MusicTrack[], incoming: MusicTrack[]): MusicTrack[] {
+  const seen = new Set(existing.map((t) => t.videoId));
+  const merged = [...existing];
+  for (const track of incoming) {
+    if (!seen.has(track.videoId)) {
+      seen.add(track.videoId);
+      merged.push(track);
+    }
+  }
+  return merged;
+}
+
 function applyEvent(msg: Message, ev: ServerEvent) {
   const parts = msg.parts;
   const last = parts[parts.length - 1];
@@ -156,7 +153,6 @@ function applyEvent(msg: Message, ev: ServerEvent) {
     }
     case "text": {
       const blockId = ev.blockId ?? "default";
-      // only extend the LAST part, so text / tool / text keeps its real order
       if (last?.kind === "text" && last.blockId === blockId) parts[parts.length - 1] = { ...last, text: last.text + ev.delta };
       else parts.push({ kind: "text", id: uid(), blockId, text: ev.delta });
       break;
@@ -203,11 +199,11 @@ function applyEvent(msg: Message, ev: ServerEvent) {
     case "artifact": {
       const p: Part = { kind: "artifact", id: ev.artifactId, artifactId: ev.artifactId, title: ev.title, artifactKind: ev.kind, language: ev.language, content: ev.content };
       const i = parts.findIndex((x) => x.kind === "artifact" && x.artifactId === ev.artifactId);
-      if (i >= 0) parts[i] = p; else parts.push(p); // same id = streamed update
+      if (i >= 0) parts[i] = p; else parts.push(p);
       break;
     }
     case "error": parts.push({ kind: "error", id: uid(), message: ev.message }); break;
-    default: break; // unknown / "done": nothing to draw (done flag is handled by the caller)
+    default: break;
   }
 }
 
@@ -231,38 +227,51 @@ export function reducer(state: ChatState, a: Action): ChatState {
         };
       }
 
-      let event = a.event;
-      let musicPlayback = state.musicPlayback;
-      if (a.event.type === "tool_result" && a.event.ok !== false) {
-        const tracks = musicQueue(a.event.output) ?? musicQueue(a.event.summary);
-        if (tracks) {
-          const current = tracks[0];
-          musicPlayback = {
-            state: "playing",
-            videoId: current.videoId,
-            title: current.title,
-            url: current.url,
-            artist: current.artist,
-            tracks,
-            queueIndex: 0,
-            currentTime: 0,
-            duration: current.duration ?? null,
-            yt_ui: "hidden",
-          };
-          event = {
-            ...a.event,
-            summary: `Playing ${current.title} · ${tracks.length - 1} related tracks cached`,
-            output: undefined,
-          };
-        }
+      if (a.event.type === "music_search_result") {
+        const nextTracks = validMusicTracks(a.event.tracks);
+        const isAppend = Boolean(a.event.append) && a.event.query === state.musicSearchQuery;
+        const mergedResults = isAppend
+          ? mergeUniqueTracks(state.musicSearchResults, nextTracks)
+          : nextTracks;
+        return {
+          ...state,
+          musicSearchQuery: a.event.query,
+          musicSearchResults: mergedResults,
+          musicSearchHasMore: a.event.hasMore ?? false,
+          musicSearchPending: false,
+          musicSearchError: a.event.error ?? null,
+          musicRecommendations: a.event.recommendations === undefined
+            ? state.musicRecommendations
+            : validMusicTracks(a.event.recommendations),
+          musicRecommendationsHasMore: a.event.recommendations === undefined
+            ? state.musicRecommendationsHasMore
+            : true,
+        };
       }
 
+      if (a.event.type === "music_recommendations_result") {
+        const nextTracks = validMusicTracks(a.event.tracks);
+        const isAppend = a.event.append !== false;
+        const merged = isAppend
+          ? mergeUniqueTracks(state.musicRecommendations, nextTracks)
+          : nextTracks;
+        return {
+          ...state,
+          musicRecommendations: merged,
+          musicRecommendationsHasMore: a.event.hasMore ?? false,
+          musicRecommendationsPending: false,
+        };
+      }
+
+      let musicPlayback = state.musicPlayback;
       if (a.event.type === "music_playback") {
+        if (state.musicPlayback?.updatedAt && a.event.updatedAt && a.event.updatedAt < state.musicPlayback.updatedAt) return state;
         if (a.event.state === "stopped") {
           return {
             ...state,
             musicPlayback: null,
             musicRecommendations: a.event.recommendations === undefined ? state.musicRecommendations : validMusicTracks(a.event.recommendations),
+            musicRecommendationsHasMore: a.event.recommendations === undefined ? state.musicRecommendationsHasMore : true,
             musicControlPending: false,
             musicControlError: null,
           };
@@ -272,16 +281,21 @@ export function reducer(state: ChatState, a: Action): ChatState {
           musicControlPending: false,
           musicControlError: null,
           musicRecommendations: a.event.recommendations === undefined ? state.musicRecommendations : validMusicTracks(a.event.recommendations),
+          musicRecommendationsHasMore: a.event.recommendations === undefined ? state.musicRecommendationsHasMore : true,
           musicPlayback: {
-            state: a.event.state,
+            state: a.event.state === "ended" ? "paused" : a.event.state,
+            commandId: a.event.commandId ?? state.musicPlayback?.commandId ?? 0,
             videoId: a.event.videoId,
             title: a.event.title,
             url: a.event.url,
             artist: a.event.artist,
             tracks: a.event.tracks ?? state.musicPlayback?.tracks ?? [],
             queueIndex: a.event.queueIndex ?? state.musicPlayback?.queueIndex ?? 0,
-            currentTime: a.event.currentTime ?? state.musicPlayback?.currentTime ?? 0,
-            duration: a.event.duration ?? state.musicPlayback?.duration ?? null,
+            currentTime: a.event.positionSec ?? a.event.currentTime ?? state.musicPlayback?.currentTime ?? 0,
+            duration: a.event.durationSec ?? a.event.duration ?? state.musicPlayback?.duration ?? null,
+            errorMessage: a.event.errorMessage,
+            ytErrorCode: a.event.ytErrorCode,
+            updatedAt: a.event.updatedAt ?? state.musicPlayback?.updatedAt,
             yt_ui: a.event.yt_ui,
           },
         };
@@ -297,7 +311,7 @@ export function reducer(state: ChatState, a: Action): ChatState {
       }
       const msg: Message = { ...last, parts: [...last.parts] };
       msgs[msgs.length - 1] = msg;
-      applyEvent(msg, event);
+      applyEvent(msg, a.event);
       if (finished) msg.done = true;
       return {
         ...state,
@@ -314,6 +328,16 @@ export function reducer(state: ChatState, a: Action): ChatState {
       return { ...state, musicControlPending: true, musicControlError: null };
     case "music_control_timeout":
       return { ...state, musicControlPending: false, musicControlError: "The music player did not respond. Try that control again." };
+    case "music_search_pending":
+      return {
+        ...state,
+        musicSearchQuery: a.query,
+        musicSearchResults: a.append ? state.musicSearchResults : state.musicSearchResults,
+        musicSearchPending: true,
+        musicSearchError: null,
+      };
+    case "music_recommendations_pending":
+      return { ...state, musicRecommendationsPending: true };
     case "stop":
     case "connection": {
       const lost = a.type === "connection" && a.status === "closed";
@@ -337,6 +361,8 @@ export function reducer(state: ChatState, a: Action): ChatState {
         ...state, messages: msgs, phase: "idle",
         connection: lost ? "closed" : state.connection,
         musicControlPending: lost || a.type === "stop" ? false : state.musicControlPending,
+        musicSearchPending: lost || a.type === "stop" ? false : state.musicSearchPending,
+        musicRecommendationsPending: lost || a.type === "stop" ? false : state.musicRecommendationsPending,
         musicControlError: lost ? "The music player connection was interrupted." : state.musicControlError,
         cancelled: a.type === "stop" ? true : state.cancelled,
       };
@@ -347,6 +373,7 @@ export function reducer(state: ChatState, a: Action): ChatState {
         connection: state.connection,
         musicPlayback: state.musicPlayback,
         musicRecommendations: state.musicRecommendations,
+        musicRecommendationsHasMore: state.musicRecommendationsHasMore,
       };
   }
 }

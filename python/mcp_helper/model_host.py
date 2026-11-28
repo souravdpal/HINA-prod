@@ -1,10 +1,11 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
-import socket
 import sys
+import time
 import uuid
 from contextlib import AsyncExitStack
 from datetime import datetime
@@ -36,6 +37,43 @@ from direct_mcp import (  # noqa: E402
     parse_direct_mcp_mention,
     resolve_direct_mcp_call,
 )
+from music_data import music_data  # noqa: E402
+from subhelper.yt_lister import search_and_refresh_cache  # noqa: E402
+
+# --- File-request detection (wraps direct_mcp.infer_research_file_query) -----------------
+_orig_infer_research_file_query = infer_research_file_query
+_FILE_VERB = r"(?:makes?|creates?|writes?|saves?|puts?|generates?|exports?)"
+
+
+def infer_research_file_query(user_text: str):
+    found = _orig_infer_research_file_query(user_text)
+    if found:
+        return found
+    if not re.search(r"\b[\w-]+\.(?:md|txt)\b|\bnotes?\b|\bmarkdown\b|\btxt\b", user_text, re.I):
+        return None
+    if not re.search(rf"\b{_FILE_VERB}\b", user_text, re.I):
+        return None
+    if not re.search(r"\b(?:search|research|look\s+up|find)\b", user_text, re.I):
+        return None
+    topic = re.split(rf"\b(?:and\s+)?(?:then\s+)?{_FILE_VERB}\b", user_text, maxsplit=1, flags=re.I)[0]
+    topic = re.sub(
+        r"^\s*(?:please\s+)?(?:search(?:\s+online)?(?:\s+(?:for|about))?|research|look\s+up|find)\s+",
+        "", topic, flags=re.I,
+    )
+    topic = re.sub(r"\s+(?:and|then)\s*$", "", topic.strip(" ,."), flags=re.I)
+    return topic.strip(" ,.") or None
+
+
+def _requested_ext(user_text: str) -> str:
+    m = re.search(r"\.(md|txt)\b", user_text or "", re.I)
+    if m:
+        return "." + m.group(1).lower()
+    return ".md" if re.search(r"\b(?:markdown|notes)\b", user_text or "", re.I) else ".txt"
+
+
+def _requested_filename(user_text: str) -> Optional[str]:
+    m = re.search(r"\b([\w-]+\.(?:md|txt))\b", user_text or "", re.I)
+    return m.group(1) if m else None
 
 
 def _load_env_files() -> None:
@@ -103,8 +141,7 @@ TOOL_TIMEOUT_SECONDS = {
     "read_website": 35,
     "search_images": 60,
     "play_music": 20,
-    "pause_music": 15,
-    "stop_music": 15,
+    "search_music": 15,
     "ui_send": 15,
 }
 OUTPUT_DIR = BASE_DIR / "outputs"
@@ -197,7 +234,7 @@ def load_mcp_servers(config_path: Path = MCP_CONFIG_PATH) -> Dict[str, StdioServ
 # ---------------------------------------------------------------------------
 # 2. Local Python tools (optional, no separate MCP server needed)
 # ---------------------------------------------------------------------------
-def _save_text_file(title: str, content: str) -> str:
+def _save_text_file(title: str, content: str, ext: str = ".txt") -> str:
     """Write a bounded UTF-8 text file under python/outputs and return its download link."""
     if not isinstance(title, str) or not title.strip():
         raise ValueError("A short file title is required.")
@@ -206,9 +243,10 @@ def _save_text_file(title: str, content: str) -> str:
     if len(content.encode("utf-8")) > 512_000:
         raise ValueError("Text files are limited to 512 KB.")
 
+    ext = ext if ext in (".txt", ".md") else ".txt"
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:64].strip("-") or "hina-note"
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    filename = f"{slug}-{stamp}-{uuid.uuid4().hex[:8]}.txt"
+    filename = f"{slug}-{stamp}-{uuid.uuid4().hex[:8]}{ext}"
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     target = OUTPUT_DIR / filename
     temporary = OUTPUT_DIR / f".{filename}.{uuid.uuid4().hex[:8]}.tmp"
@@ -270,9 +308,22 @@ def _extract_mcp_text(call_result) -> str:
 _MUSIC_PLAYBACK: Dict[str, Any] | None = None
 _MUSIC_QUEUE: List[Dict[str, Any]] = []
 _MUSIC_QUEUE_INDEX = 0
-_MUSIC_IPC_SOCKET = Path("/tmp/hina_music_mpv.sock")
+_MUSIC_COMMAND_ID = 0
 _MUSIC_RECENT_IDS: List[str] = []
 _MUSIC_RECENT_KEYS: List[str] = []
+_MUSIC_HISTORY_ID: int | None = None
+_MUSIC_LISTENED_SECONDS = 0.0
+_MUSIC_LAST_SNAPSHOT_AT: float | None = None
+_MUSIC_LAST_POSITION = 0.0
+_MUSIC_LAST_FLUSH_AT = 0.0
+_MUSIC_RECOMMENDATION_CACHE: List[Dict[str, Any]] = []
+_MUSIC_SEARCH_CACHE: List[Dict[str, Any]] = []
+_MUSIC_CONTROL_LOCK = asyncio.Lock()
+_MUSIC_AUTOPLAY = os.getenv("HINA_MUSIC_AUTOPLAY", "true").strip().lower() not in {"0", "false", "no", "off"}
+try:
+    _MUSIC_RECOMMENDATION_CACHE = music_data.recommendations(limit=15)
+except Exception as error:
+    logger.warning("Music recommendations could not be loaded: %s", error)
 
 
 def _music_title_key(title: str) -> str:
@@ -324,24 +375,116 @@ def _curate_music_queue(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def _music_recommendations() -> List[Dict[str, Any]]:
-    current_id = _MUSIC_PLAYBACK.get("videoId") if _MUSIC_PLAYBACK else None
-    recommendations = []
-    seen_ids = set()
-    seen_titles = set()
-    for track in _MUSIC_QUEUE:
-        video_id = track.get("videoId", "")
-        title_key = _music_title_key(track.get("title", ""))
-        if not video_id or video_id == current_id or video_id in _MUSIC_RECENT_IDS or video_id in seen_ids:
-            continue
-        if title_key and (title_key in _MUSIC_RECENT_KEYS or title_key in seen_titles):
-            continue
-        recommendations.append(track)
-        seen_ids.add(video_id)
-        if title_key:
-            seen_titles.add(title_key)
-        if len(recommendations) == 4:
-            break
-    return recommendations
+    return list(_MUSIC_RECOMMENDATION_CACHE)
+
+
+def _music_wire_event(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach the authoritative, reconnect-safe player snapshot fields."""
+    if event.get("type") != "music_playback":
+        return event
+    state = event.get("state")
+    event = dict(event)
+    event["isPlaying"] = state == "playing"
+    event["positionSec"] = 0.0 if state == "stopped" else float(event.get("currentTime", 0) or 0)
+    event["durationSec"] = event.get("duration")
+    event["updatedAt"] = int(time.time() * 1000)
+    return event
+
+
+def _refresh_music_recommendations(query_hint: str = "", limit: int = 15) -> List[Dict[str, Any]]:
+    global _MUSIC_RECOMMENDATION_CACHE
+    current_title = _MUSIC_PLAYBACK.get("title", "") if _MUSIC_PLAYBACK else ""
+    current_artist = _MUSIC_PLAYBACK.get("artist", "") if _MUSIC_PLAYBACK else ""
+    recommendations = list(
+        music_data.recommendations(
+            current_title=current_title,
+            current_artist=current_artist,
+            query_hint=query_hint,
+            limit=limit,
+        ) or []
+    )
+    if len(recommendations) < limit:
+        current_id = _MUSIC_PLAYBACK.get("videoId") if _MUSIC_PLAYBACK else None
+        seen: set[str] = {str(item.get("videoId") or "") for item in recommendations if item.get("videoId")}
+        seen_titles: set[str] = {
+            _music_title_key(str(item.get("title") or ""))
+            for item in recommendations
+            if item.get("title")
+        }
+        if current_id:
+            seen.add(str(current_id))
+        if current_title:
+            seen_titles.add(_music_title_key(current_title))
+        for track in (*_MUSIC_QUEUE, *_MUSIC_SEARCH_CACHE):
+            video_id = track.get("videoId", "")
+            title_key = _music_title_key(track.get("title", ""))
+            if not video_id or video_id in _MUSIC_RECENT_IDS or video_id in seen:
+                continue
+            if title_key and (title_key in _MUSIC_RECENT_KEYS or title_key in seen_titles):
+                continue
+            recommendations.append(track)
+            seen.add(video_id)
+            if title_key:
+                seen_titles.add(title_key)
+            if len(recommendations) >= limit:
+                break
+    _MUSIC_RECOMMENDATION_CACHE = recommendations[:limit]
+    music_data.mark_recommended(_MUSIC_RECOMMENDATION_CACHE)
+    return list(_MUSIC_RECOMMENDATION_CACHE)
+
+
+def _start_music_history(track: Dict[str, Any]) -> None:
+    global _MUSIC_HISTORY_ID, _MUSIC_LISTENED_SECONDS, _MUSIC_LAST_SNAPSHOT_AT
+    global _MUSIC_LAST_POSITION, _MUSIC_LAST_FLUSH_AT
+    _MUSIC_HISTORY_ID = music_data.begin_listen(str(track.get("title") or "Music"), str(track.get("artist") or ""))
+    _MUSIC_LISTENED_SECONDS = 0.0
+    _MUSIC_LAST_SNAPSHOT_AT = time.monotonic()
+    _MUSIC_LAST_POSITION = 0.0
+    _MUSIC_LAST_FLUSH_AT = time.monotonic()
+
+
+def _account_music_listen(
+    position: float, state: str, duration: Any, *, flush: bool = False,
+    complete: bool = False, defer_write: bool = False,
+) -> None:
+    global _MUSIC_LISTENED_SECONDS, _MUSIC_LAST_SNAPSHOT_AT, _MUSIC_LAST_POSITION, _MUSIC_LAST_FLUSH_AT
+    now = time.monotonic()
+    if _MUSIC_LAST_SNAPSHOT_AT is not None and state == "playing":
+        delta_time = max(0.0, min(8.0, now - _MUSIC_LAST_SNAPSHOT_AT))
+        delta_position = position - _MUSIC_LAST_POSITION
+        if 0 <= delta_position <= 15:
+            _MUSIC_LISTENED_SECONDS += min(delta_time, delta_position)
+    _MUSIC_LAST_SNAPSHOT_AT = now
+    _MUSIC_LAST_POSITION = max(0.0, position)
+    should_flush = flush or complete or now - _MUSIC_LAST_FLUSH_AT >= 15
+    if should_flush and _MUSIC_HISTORY_ID is not None:
+        event_id = _MUSIC_HISTORY_ID
+        listened = _MUSIC_LISTENED_SECONDS
+        if defer_write:
+            try:
+                task = asyncio.get_running_loop().create_task(asyncio.to_thread(
+                    music_data.update_listen, event_id, listened, duration, complete
+                ))
+                task.add_done_callback(_log_music_history_write)
+            except RuntimeError:
+                music_data.update_listen(event_id, listened, duration, complete=complete)
+        else:
+            music_data.update_listen(event_id, listened, duration, complete=complete)
+        _MUSIC_LAST_FLUSH_AT = now
+
+
+def _log_music_history_write(task: asyncio.Task) -> None:
+    try:
+        task.result()
+    except Exception as error:
+        logger.warning("Music listening history could not be saved: %s", error)
+
+
+def _finish_music_history(duration: Any, *, complete: bool = False) -> None:
+    if _MUSIC_HISTORY_ID is not None:
+        music_data.update_listen(
+            _MUSIC_HISTORY_ID, _MUSIC_LISTENED_SECONDS, duration, complete=complete
+        )
 
 
 def _music_tracks(tool_output: str) -> List[Dict[str, Any]]:
@@ -378,79 +521,9 @@ def _music_tracks(tool_output: str) -> List[Dict[str, Any]]:
     return valid
 
 
-def _read_music_snapshot_properties() -> Tuple[Any, Any, Any]:
-    if not _MUSIC_IPC_SOCKET.exists():
-        raise RuntimeError("The music player is not available.")
-    values: Dict[int, Any] = {}
-    response = b""
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(1.0)
-            client.connect(str(_MUSIC_IPC_SOCKET))
-            for request_id, name in enumerate(("pause", "time-pos", "duration"), start=1):
-                command = {"command": ["get_property", name], "request_id": request_id}
-                client.sendall((json.dumps(command) + "\n").encode("utf-8"))
-                while b"\n" not in response:
-                    chunk = client.recv(4096)
-                    if not chunk:
-                        raise RuntimeError("The music player closed the connection.")
-                    response += chunk
-                line, response = response.split(b"\n", 1)
-                result = json.loads(line.decode("utf-8", errors="replace"))
-                if result.get("request_id") == request_id and result.get("error") == "success":
-                    values[request_id] = result.get("data")
-                else:
-                    values[request_id] = None
-    except (OSError, json.JSONDecodeError) as error:
-        raise RuntimeError("Could not read the music player state.") from error
-    return values.get(1), values.get(2), values.get(3)
-
-
-async def _music_snapshot_event() -> Optional[Dict[str, Any]]:
-    global _MUSIC_PLAYBACK
-
-    previous = _MUSIC_PLAYBACK
-    if previous is None:
+def _music_snapshot_event() -> Optional[Dict[str, Any]]:
+    if _MUSIC_PLAYBACK is None:
         return None
-
-    def stopped_event() -> Dict[str, Any]:
-        global _MUSIC_PLAYBACK
-        event = {
-            "type": "music_playback",
-            **previous,
-            "state": "stopped",
-            "yt_ui": "show",
-            "tracks": _MUSIC_QUEUE,
-            "queueIndex": _MUSIC_QUEUE_INDEX,
-            "recommendations": _music_recommendations(),
-        }
-        _MUSIC_PLAYBACK = None
-        return event
-
-    if not _MUSIC_IPC_SOCKET.exists():
-        return stopped_event()
-
-    try:
-        paused, current_time, duration = await asyncio.to_thread(_read_music_snapshot_properties)
-    except Exception as error:
-        logger.warning("Music player sync failed: %s", error)
-        if _MUSIC_PLAYBACK is not previous:
-            return None
-        return stopped_event()
-
-    if _MUSIC_PLAYBACK is not previous:
-        return None
-
-    seconds = current_time if isinstance(current_time, (int, float)) and current_time >= 0 else previous.get("currentTime", 0)
-    previous_duration = previous.get("duration")
-    total = duration if isinstance(duration, (int, float)) and duration > 0 else previous_duration
-    state = "paused" if paused is True else "playing" if paused is False else previous.get("state", "playing")
-    _MUSIC_PLAYBACK = {
-        **previous,
-        "state": state,
-        "currentTime": float(seconds),
-        "duration": float(total) if isinstance(total, (int, float)) else None,
-    }
     return {
         "type": "music_playback",
         **_MUSIC_PLAYBACK,
@@ -460,185 +533,259 @@ async def _music_snapshot_event() -> Optional[Dict[str, Any]]:
     }
 
 
-def _music_ipc(payload: Dict[str, Any]) -> Dict[str, Any]:
-    if not _MUSIC_IPC_SOCKET.exists():
-        raise RuntimeError("The music player is not available.")
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(1.5)
-            client.connect(str(_MUSIC_IPC_SOCKET))
-            client.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            response = b""
-            while b"\n" not in response:
-                chunk = client.recv(4096)
-                if not chunk:
-                    break
-                response += chunk
-        if not response:
-            raise RuntimeError("The music player did not respond.")
-        result = json.loads(response.decode("utf-8", errors="replace").splitlines()[0])
-    except (OSError, json.JSONDecodeError) as error:
-        raise RuntimeError("Could not communicate with the music player.") from error
-    if result.get("error") not in (None, "success"):
-        raise RuntimeError(f"The music player rejected the command: {result['error']}")
-    return result
-
-
-async def _start_cached_music_track(track: Dict[str, str]) -> None:
-    """Restart a previously fetched recommendation without doing another search."""
-    params = load_mcp_servers().get("music")
-    if params is None:
-        raise RuntimeError("The music server is disabled or not configured.")
-
-    _, server_stack, session, listed = await _connect_mcp_server("music", params)
-    try:
-        if not any(tool.name == "play_music" for tool in listed.tools):
-            raise RuntimeError("The music server cannot play cached tracks.")
-        result = await asyncio.wait_for(
-            session.call_tool("play_music", {
-                "query": track["title"],
-                "artist": track.get("artist", ""),
-                "url": track["url"],
-            }),
-            timeout=TOOL_TIMEOUT_SECONDS.get("play_music", 20),
-        )
-    except asyncio.TimeoutError as error:
-        raise RuntimeError("Starting the selected track took too long.") from error
-    finally:
-        await server_stack.aclose()
-
-    if getattr(result, "isError", False):
-        raise RuntimeError(_extract_mcp_text(result) or "The music server could not start this track.")
-    started = _music_tracks(_extract_mcp_text(result))
-    if not started or started[0]["videoId"] != track["videoId"]:
-        raise RuntimeError("The music server did not confirm the selected track.")
-
-
 def _music_playback_event(
     tool_name: str,
     fn_args: Dict[str, Any],
     tool_output: str,
 ) -> Optional[Dict[str, Any]]:
-    global _MUSIC_PLAYBACK, _MUSIC_QUEUE, _MUSIC_QUEUE_INDEX
+    global _MUSIC_PLAYBACK, _MUSIC_QUEUE, _MUSIC_QUEUE_INDEX, _MUSIC_COMMAND_ID
+    global _MUSIC_HISTORY_ID
 
-    if tool_name == "play_music":
-        tracks = _curate_music_queue(_music_tracks(tool_output))
-        if tracks:
-            _MUSIC_QUEUE = tracks
-            _MUSIC_QUEUE_INDEX = 0
-            current = tracks[0]
-            _remember_music_track(current)
-            _MUSIC_PLAYBACK = {
-                "state": "playing",
-                "videoId": current["videoId"],
-                "title": current["title"],
-                "url": current["url"],
-                "artist": current.get("artist", ""),
-                "yt_ui": "hidden",
-                "currentTime": 0.0,
-                "duration": current.get("duration"),
-            }
-            return {
-                "type": "music_playback",
-                **_MUSIC_PLAYBACK,
-                "tracks": _MUSIC_QUEUE,
-                "queueIndex": _MUSIC_QUEUE_INDEX,
-                "recommendations": _music_recommendations(),
-            }
+    if tool_name != "play_music":
+        return None
 
+    tracks = _curate_music_queue(_music_tracks(tool_output))
+    if not tracks:
         match = re.search(r"https?://(?:www\.)?youtube\.com/watch\?v=([A-Za-z0-9_-]{11})", tool_output)
         if not match:
             return None
-
         title = str(fn_args.get("query") or "").strip()
+        if re.match(r"https?://", title, re.I):
+            title = ""
         if not title:
             song = str(fn_args.get("song") or "").strip()
             artist = str(fn_args.get("artist") or "").strip()
             title = " by ".join(value for value in (song, artist) if value) or "Music"
-        _MUSIC_PLAYBACK = {
-            "state": "playing",
-            "videoId": match.group(1),
-            "title": title,
-            "url": match.group(0),
-            "yt_ui": "hidden",
-            "currentTime": 0.0,
-            "duration": None,
-        }
-        _MUSIC_QUEUE = [{
-            "videoId": match.group(1),
-            "title": title,
-            "url": match.group(0),
-        }]
-        _remember_music_track(_MUSIC_QUEUE[0])
-        _MUSIC_QUEUE_INDEX = 0
-        return {
-            "type": "music_playback",
-            **_MUSIC_PLAYBACK,
-            "tracks": _MUSIC_QUEUE,
-            "queueIndex": _MUSIC_QUEUE_INDEX,
-            "recommendations": [],
-        }
+        video_id = match.group(1)
+        tracks = [{"videoId": video_id, "title": title, "url": f"https://www.youtube.com/watch?v={video_id}"}]
 
-    if tool_name == "pause_music" and tool_output.startswith("Playback action '") and _MUSIC_PLAYBACK:
-        action = str(fn_args.get("action") or "toggle")
-        if action == "pause":
-            state = "paused"
-        elif action == "resume":
-            state = "playing"
-        else:
-            state = "paused" if _MUSIC_PLAYBACK["state"] == "playing" else "playing"
-        _MUSIC_PLAYBACK = {**_MUSIC_PLAYBACK, "state": state}
-        return {
-            "type": "music_playback",
-            **_MUSIC_PLAYBACK,
-            "tracks": _MUSIC_QUEUE,
-            "queueIndex": _MUSIC_QUEUE_INDEX,
+    if _MUSIC_PLAYBACK:
+        _account_music_listen(
+            float(_MUSIC_PLAYBACK.get("currentTime", 0) or 0),
+            str(_MUSIC_PLAYBACK.get("state", "paused")),
+            _MUSIC_PLAYBACK.get("duration"), flush=True,
+        )
+    _finish_music_history(_MUSIC_PLAYBACK.get("duration") if _MUSIC_PLAYBACK else None)
+    _MUSIC_HISTORY_ID = None
+    raw_query = str(fn_args.get("query") or "").strip()
+    if raw_query and not re.match(r"^https?://", raw_query, re.IGNORECASE) and hasattr(music_data, "record_search_query"):
+        try:
+            music_data.record_search_query(raw_query)
+        except Exception as error:
+            logger.warning("Music search cue could not be recorded: %s", error)
+    music_data.cache_tracks(tracks, source_title=tracks[0].get("title", ""))
+    _MUSIC_QUEUE = tracks
+    _MUSIC_QUEUE_INDEX = 0
+    current = tracks[0]
+    _MUSIC_COMMAND_ID += 1
+    _remember_music_track(current)
+    _MUSIC_PLAYBACK = {
+        "state": "loading",
+        "commandId": _MUSIC_COMMAND_ID,
+        "videoId": current["videoId"],
+        "title": current["title"],
+        "url": current["url"],
+        "artist": current.get("artist", ""),
+        "yt_ui": "show",
+        "currentTime": 0.0,
+        "duration": current.get("duration"),
+    }
+    recommendations = _refresh_music_recommendations(query_hint=raw_query)
+    return {
+        "type": "music_playback",
+        **_MUSIC_PLAYBACK,
+        "tracks": _MUSIC_QUEUE,
+        "queueIndex": _MUSIC_QUEUE_INDEX,
+        "recommendations": recommendations,
+    }
+
+
+async def _handle_music_search(
+    raw_query: Any,
+    offset: int = 0,
+    limit: int = 15,
+    append: bool = False,
+) -> None:
+    global _MUSIC_SEARCH_CACHE
+    clean_query = str(raw_query or "").strip()
+    safe_offset = max(0, int(offset))
+    bounded_limit = max(1, min(30, int(limit)))
+    if not clean_query:
+        await bridge.send({
+            "type": "music_search_result",
+            "query": "",
+            "tracks": [],
+            "offset": 0,
+            "hasMore": False,
+            "append": False,
             "recommendations": _music_recommendations(),
-        }
-
-    if tool_name == "pause_music" and "no active music playback session" in tool_output.lower() and _MUSIC_PLAYBACK:
-        event = {
-            "type": "music_playback",
-            **_MUSIC_PLAYBACK,
-            "state": "stopped",
-            "yt_ui": "show",
-            "tracks": _MUSIC_QUEUE,
-            "queueIndex": _MUSIC_QUEUE_INDEX,
-            "recommendations": _music_recommendations(),
-        }
-        _MUSIC_PLAYBACK = None
-        return event
-
-    if tool_name == "stop_music" and tool_output == "Music stopped." and _MUSIC_PLAYBACK:
-        event = {
-            "type": "music_playback",
-            **_MUSIC_PLAYBACK,
-            "state": "stopped",
-            "yt_ui": "show",
-            "tracks": _MUSIC_QUEUE,
-            "queueIndex": _MUSIC_QUEUE_INDEX,
-            "recommendations": _music_recommendations(),
-        }
-        _MUSIC_PLAYBACK = None
-        return event
-
-    return None
-
-
-async def handle_music_control(action: str, position: Any = None, video_id: Any = None) -> None:
-    global _MUSIC_PLAYBACK, _MUSIC_QUEUE, _MUSIC_QUEUE_INDEX
-
-    if action == "sync":
-        event = await _music_snapshot_event()
-        if event:
-            await bridge.send(event)
+            "error": "Enter a song, artist, or mood to search.",
+        })
         return
 
-    if action not in {"pause", "resume", "stop", "next", "previous", "seek", "play"}:
+    try:
+        payload = await asyncio.wait_for(
+            asyncio.to_thread(
+                search_and_refresh_cache,
+                clean_query,
+                limit=bounded_limit,
+                offset=safe_offset,
+                timeout_seconds=8.0,
+            ),
+            timeout=12.0,
+        )
+        tracks = payload.get("tracks") or []
+        has_more = bool(payload.get("hasMore"))
+        err_msg = payload.get("error")
+        if not tracks:
+            tracks = music_data.search_cached(clean_query, limit=bounded_limit, offset=safe_offset)
+        if not tracks:
+            await bridge.send({
+                "type": "music_search_result",
+                "query": clean_query,
+                "tracks": [],
+                "offset": safe_offset,
+                "hasMore": False,
+                "append": append,
+                "recommendations": _music_recommendations(),
+                "error": None if append else (err_msg or f"No tracks found for '{clean_query}'."),
+            })
+            return
+
+        async with _MUSIC_CONTROL_LOCK:
+            if append and safe_offset > 0:
+                existing_ids = {t.get("videoId") for t in _MUSIC_SEARCH_CACHE}
+                _MUSIC_SEARCH_CACHE = [
+                    *_MUSIC_SEARCH_CACHE,
+                    *(t for t in tracks if t.get("videoId") not in existing_ids),
+                ]
+            else:
+                _MUSIC_SEARCH_CACHE = list(tracks)
+            recommendations = _refresh_music_recommendations(query_hint=clean_query)
+
+        await bridge.send({
+            "type": "music_search_result",
+            "query": clean_query,
+            "tracks": tracks,
+            "offset": safe_offset,
+            "hasMore": has_more,
+            "append": append,
+            "recommendations": recommendations,
+        })
+    except Exception as error:
+        logger.warning("Music search failed for %r: %s", clean_query, error)
+        cached = music_data.search_cached(clean_query, limit=bounded_limit, offset=safe_offset)
+        detail = (str(error) or type(error).__name__).splitlines()[0][:180]
+        await bridge.send({
+            "type": "music_search_result",
+            "query": clean_query,
+            "tracks": cached,
+            "offset": safe_offset,
+            "hasMore": False,
+            "append": append,
+            "recommendations": _music_recommendations(),
+            "error": None if cached else detail,
+        })
+
+
+async def _handle_music_recommendations(
+    offset: int = 0,
+    limit: int = 15,
+    append: bool = True,
+) -> None:
+    global _MUSIC_RECOMMENDATION_CACHE
+    safe_offset = max(0, int(offset))
+    bounded_limit = max(1, min(30, int(limit)))
+    async with _MUSIC_CONTROL_LOCK:
+        current_title = _MUSIC_PLAYBACK.get("title", "") if _MUSIC_PLAYBACK else ""
+        current_artist = _MUSIC_PLAYBACK.get("artist", "") if _MUSIC_PLAYBACK else ""
+        recs = list(
+            music_data.recommendations(
+                current_title=current_title,
+                current_artist=current_artist,
+                offset=safe_offset,
+                limit=bounded_limit + 1,
+            ) or []
+        )
+        has_more = len(recs) > bounded_limit
+        page = recs[:bounded_limit]
+        if page:
+            music_data.mark_recommended(page)
+            if append and safe_offset > 0:
+                existing_ids = {t.get("videoId") for t in _MUSIC_RECOMMENDATION_CACHE}
+                _MUSIC_RECOMMENDATION_CACHE = [
+                    *_MUSIC_RECOMMENDATION_CACHE,
+                    *(t for t in page if t.get("videoId") not in existing_ids),
+                ]
+            else:
+                _MUSIC_RECOMMENDATION_CACHE = list(page)
+
+    await bridge.send({
+        "type": "music_recommendations_result",
+        "tracks": page,
+        "offset": safe_offset,
+        "hasMore": has_more,
+        "append": append,
+    })
+
+
+async def handle_music_control(
+    action: str,
+    position: Any = None,
+    video_id: Any = None,
+    query: Any = None,
+    offset: Any = None,
+    limit: Any = None,
+    append: Any = None,
+    **extra: Any,
+) -> None:
+    if action == "search":
+        search_query = query if isinstance(query, str) else extra.get("query")
+        raw_offset = offset if offset is not None else extra.get("offset", 0)
+        raw_limit = limit if limit is not None else extra.get("limit", 15)
+        raw_append = append if append is not None else extra.get("append", False)
+        asyncio.create_task(
+            _handle_music_search(
+                search_query,
+                offset=_bounded_int(raw_offset, 0, 0, 200),
+                limit=_bounded_int(raw_limit, 15, 1, 30),
+                append=bool(raw_append),
+            )
+        )
+        return
+    if action == "recommendations":
+        raw_offset = offset if offset is not None else extra.get("offset", 0)
+        raw_limit = limit if limit is not None else extra.get("limit", 15)
+        raw_append = append if append is not None else extra.get("append", True)
+        asyncio.create_task(
+            _handle_music_recommendations(
+                offset=_bounded_int(raw_offset, 0, 0, 200),
+                limit=_bounded_int(raw_limit, 15, 1, 30),
+                append=bool(raw_append),
+            )
+        )
+        return
+    async with _MUSIC_CONTROL_LOCK:
+        await _handle_music_control_locked(action, position, video_id)
+
+
+async def _handle_music_control_locked(action: str, position: Any = None, video_id: Any = None) -> None:
+    global _MUSIC_PLAYBACK, _MUSIC_QUEUE, _MUSIC_QUEUE_INDEX, _MUSIC_COMMAND_ID
+    global _MUSIC_HISTORY_ID
+
+    if action == "sync":
+        if _MUSIC_PLAYBACK:
+            _refresh_music_recommendations()
+        event = _music_snapshot_event()
+        if event:
+            await bridge.send(_music_wire_event(event))
+        return
+
+    if action not in {"next", "previous", "play"}:
         await bridge.send({
             "type": "music_control_result",
             "ok": False,
-            "error": "Unsupported music control.",
+            "error": "Playback controls are handled by the browser player.",
         })
         return
     if not _MUSIC_PLAYBACK and action != "play":
@@ -649,82 +796,169 @@ async def handle_music_control(action: str, position: Any = None, video_id: Any 
         })
         return
 
-    try:
-        if action == "seek":
-            if isinstance(position, bool) or not isinstance(position, (int, float)):
-                raise RuntimeError("Choose a valid playback position.")
-            target = max(0.0, float(position))
-            duration = _MUSIC_PLAYBACK.get("duration")
-            if isinstance(duration, (int, float)) and duration > 0:
-                target = min(target, float(duration))
-            await asyncio.to_thread(_music_ipc, {"command": ["set_property", "time-pos", target]})
-            _MUSIC_PLAYBACK = {**_MUSIC_PLAYBACK, "currentTime": target}
-        elif action in {"pause", "resume"}:
-            await asyncio.to_thread(_music_ipc, {"command": ["set_property", "pause", action == "pause"]})
-            state = "paused" if action == "pause" else "playing"
-            _MUSIC_PLAYBACK = {**_MUSIC_PLAYBACK, "state": state}
-        elif action == "stop":
-            await asyncio.to_thread(_music_ipc, {"command": ["quit"]})
-            stopped = {
-                "type": "music_playback",
-                **_MUSIC_PLAYBACK,
-                "state": "stopped",
-                "yt_ui": "show",
-                "tracks": _MUSIC_QUEUE,
-                "queueIndex": _MUSIC_QUEUE_INDEX,
-                "recommendations": _music_recommendations(),
-            }
-            _MUSIC_PLAYBACK = None
-            await bridge.send(stopped)
-            await bridge.send({"type": "music_control_result", "ok": True})
-            return
-        elif action in {"next", "previous", "play"}:
-            if action in {"next", "previous"} and len(_MUSIC_QUEUE) < 2:
-                raise RuntimeError("No cached similar tracks are available.")
-            if action == "play":
-                if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-                    raise RuntimeError("That recommendation could not be played.")
-                next_index = next((i for i, item in enumerate(_MUSIC_QUEUE) if item["videoId"] == video_id), -1)
-                if next_index < 0:
-                    raise RuntimeError("That recommendation is no longer in the current mix.")
-            else:
-                direction = 1 if action == "next" else -1
-                next_index = _MUSIC_QUEUE_INDEX + direction
-                if next_index < 0 or next_index >= len(_MUSIC_QUEUE):
-                    raise RuntimeError("There are no more tracks in this mix.")
-            track = _MUSIC_QUEUE[next_index]
-            if action == "play" and not _MUSIC_PLAYBACK:
-                await _start_cached_music_track(track)
-            else:
-                await asyncio.to_thread(_music_ipc, {"command": ["loadfile", track["url"], "replace"]})
-            _MUSIC_QUEUE_INDEX = next_index
-            _remember_music_track(track)
-            _MUSIC_PLAYBACK = {
-                **(_MUSIC_PLAYBACK or {}),
-                "state": "playing",
-                "videoId": track["videoId"],
-                "title": track["title"],
-                "url": track["url"],
-                "artist": track.get("artist", ""),
-                "currentTime": 0.0,
-                "duration": track.get("duration"),
-            }
-    except Exception as error:
+    if action in {"next", "previous"} and len(_MUSIC_QUEUE) < 2:
         await bridge.send({
-            "type": "music_control_result",
-            "ok": False,
-            "error": str(error),
+            "type": "music_control_result", "ok": False,
+            "error": "No cached similar tracks are available.",
         })
         return
+    if action == "play":
+        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            await bridge.send({"type": "music_control_result", "ok": False, "error": "That recommendation could not be played."})
+            return
+        next_index = next((i for i, item in enumerate(_MUSIC_QUEUE) if item["videoId"] == video_id), -1)
+        if next_index < 0:
+            selected = next(
+                (item for item in (*_MUSIC_RECOMMENDATION_CACHE, *_MUSIC_SEARCH_CACHE) if item.get("videoId") == video_id),
+                None,
+            )
+            if selected is None:
+                await bridge.send({"type": "music_control_result", "ok": False, "error": "That recommendation is no longer available."})
+                return
+            _MUSIC_QUEUE.append(selected)
+            next_index = len(_MUSIC_QUEUE) - 1
+    else:
+        next_index = _MUSIC_QUEUE_INDEX + (1 if action == "next" else -1)
+        if next_index < 0 or next_index >= len(_MUSIC_QUEUE):
+            await bridge.send({"type": "music_control_result", "ok": False, "error": "There are no more tracks in this mix."})
+            return
 
-    await bridge.send({
+    track = _MUSIC_QUEUE[next_index]
+    if _MUSIC_PLAYBACK:
+        _account_music_listen(
+            float(_MUSIC_PLAYBACK.get("currentTime", 0) or 0),
+            str(_MUSIC_PLAYBACK.get("state", "paused")),
+            _MUSIC_PLAYBACK.get("duration"), flush=True,
+        )
+    _finish_music_history(_MUSIC_PLAYBACK.get("duration") if _MUSIC_PLAYBACK else None)
+    _MUSIC_HISTORY_ID = None
+    _MUSIC_QUEUE_INDEX = next_index
+    _MUSIC_COMMAND_ID += 1
+    _remember_music_track(track)
+    music_data.cache_tracks([track], source_title=track.get("title", ""))
+    _MUSIC_PLAYBACK = {
+        "state": "loading",
+        "commandId": _MUSIC_COMMAND_ID,
+        "videoId": track["videoId"],
+        "title": track["title"],
+        "url": track["url"],
+        "artist": track.get("artist", ""),
+        "yt_ui": "show",
+        "currentTime": 0.0,
+        "duration": track.get("duration"),
+    }
+    recommendations = _refresh_music_recommendations()
+    await bridge.send(_music_wire_event({
         "type": "music_playback",
         **_MUSIC_PLAYBACK,
         "tracks": _MUSIC_QUEUE,
         "queueIndex": _MUSIC_QUEUE_INDEX,
-        "recommendations": _music_recommendations(),
-    })
+        "recommendations": recommendations,
+    }))
     await bridge.send({"type": "music_control_result", "ok": True})
+
+
+async def handle_music_state(snapshot: Dict[str, Any]) -> None:
+    """Record the browser player's confirmed state and actual listening position."""
+    global _MUSIC_PLAYBACK, _MUSIC_HISTORY_ID, _MUSIC_QUEUE_INDEX, _MUSIC_COMMAND_ID
+    async with _MUSIC_CONTROL_LOCK:
+        current = _MUSIC_PLAYBACK
+        if current is None or not isinstance(snapshot, dict):
+            return
+        if snapshot.get("videoId") != current.get("videoId"):
+            return
+        command_id = snapshot.get("commandId")
+        if isinstance(command_id, int) and command_id != current.get("commandId"):
+            return
+
+        state = snapshot.get("state")
+        allowed = {"loading", "playing", "paused", "buffering", "blocked", "error", "ended", "stopped"}
+        if state not in allowed:
+            return
+        position = snapshot.get("currentTime", current.get("currentTime", 0))
+        duration = snapshot.get("duration", current.get("duration"))
+        position = float(position) if isinstance(position, (int, float)) and math.isfinite(position) else 0.0
+        position = max(0.0, position)
+        duration = float(duration) if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0 else current.get("duration")
+        if isinstance(duration, (int, float)):
+            position = min(position, float(duration))
+
+        previous_state = str(current.get("state", "loading"))
+        if state == "playing" and _MUSIC_HISTORY_ID is None:
+            track = _MUSIC_QUEUE[_MUSIC_QUEUE_INDEX] if _MUSIC_QUEUE and _MUSIC_QUEUE_INDEX < len(_MUSIC_QUEUE) else current
+            _start_music_history(track)
+        elif _MUSIC_HISTORY_ID is not None:
+            _account_music_listen(
+                position,
+                "playing" if previous_state == "playing" else previous_state,
+                duration,
+                flush=state in {"paused", "blocked", "error", "stopped"},
+                defer_write=True,
+            )
+
+        if state == "ended":
+            if _MUSIC_HISTORY_ID is not None:
+                _account_music_listen(position, "playing", duration, flush=True, complete=True, defer_write=True)
+                _MUSIC_HISTORY_ID = None
+            if _MUSIC_AUTOPLAY and _MUSIC_QUEUE_INDEX + 1 < len(_MUSIC_QUEUE):
+                _MUSIC_QUEUE_INDEX += 1
+                next_track = _MUSIC_QUEUE[_MUSIC_QUEUE_INDEX]
+                _MUSIC_COMMAND_ID += 1
+                _remember_music_track(next_track)
+                music_data.cache_tracks([next_track], source_title=next_track.get("title", ""))
+                _MUSIC_PLAYBACK = {
+                    "state": "loading", "commandId": _MUSIC_COMMAND_ID,
+                    "videoId": next_track["videoId"], "title": next_track["title"],
+                    "url": next_track["url"], "artist": next_track.get("artist", ""),
+                    "yt_ui": "show", "currentTime": 0.0,
+                    "duration": next_track.get("duration"),
+                }
+                recommendations = _refresh_music_recommendations()
+                event = {
+                    "type": "music_playback", **_MUSIC_PLAYBACK,
+                    "tracks": _MUSIC_QUEUE, "queueIndex": _MUSIC_QUEUE_INDEX,
+                    "recommendations": recommendations,
+                }
+            else:
+                event = {
+                    "type": "music_playback", **current, "state": "stopped",
+                    "currentTime": 0.0, "tracks": _MUSIC_QUEUE,
+                    "queueIndex": _MUSIC_QUEUE_INDEX,
+                    "recommendations": _music_recommendations(),
+                }
+                _MUSIC_PLAYBACK = None
+            await bridge.send(_music_wire_event(event))
+            return
+
+        if state == "stopped":
+            event = {
+                "type": "music_playback", **current, "state": "stopped",
+                "currentTime": 0.0, "tracks": _MUSIC_QUEUE,
+                "queueIndex": _MUSIC_QUEUE_INDEX,
+                "recommendations": _music_recommendations(),
+            }
+            _finish_music_history(duration)
+            _MUSIC_HISTORY_ID = None
+            _MUSIC_PLAYBACK = None
+            await bridge.send(_music_wire_event(event))
+            return
+
+        _MUSIC_PLAYBACK = {
+            **current,
+            "state": state,
+            "currentTime": position,
+            "duration": duration,
+            "errorMessage": str(snapshot.get("errorMessage", ""))[:240],
+            "ytErrorCode": snapshot.get("ytErrorCode"),
+        }
+        state_changed = state != previous_state
+        duration_changed = duration != current.get("duration")
+        if state_changed or duration_changed:
+            await bridge.send(_music_wire_event({
+                "type": "music_playback", **_MUSIC_PLAYBACK,
+                "tracks": _MUSIC_QUEUE, "queueIndex": _MUSIC_QUEUE_INDEX,
+                "recommendations": _music_recommendations(),
+            }))
 
 
 async def _run_direct_mcp_turn(
@@ -807,7 +1041,7 @@ async def _run_direct_mcp_turn(
         if tool_name == "play_music":
             tracks = _music_tracks(tool_output)
             if tracks:
-                tool_summary = f"Playing {tracks[0]['title']} · {len(tracks) - 1} related tracks cached"
+                tool_summary = f"Found {tracks[0]['title']} · {len(tracks) - 1} related tracks cached"
 
         if track_in_host:
             state = "error" if getattr(result, "isError", False) else "ok"
@@ -828,13 +1062,13 @@ async def _run_direct_mcp_turn(
         if server_name == "music":
             playback_event = _music_playback_event(tool_name, fn_args, tool_output)
             if playback_event:
-                await bridge.send(playback_event)
+                await bridge.send(_music_wire_event(playback_event))
             tracks = _music_tracks(tool_output) if tool_name == "play_music" else []
             if tracks:
-                await bridge.emit(text=f"Now playing **{tracks[0]['title']}**.", done=True)
+                await bridge.emit(text=f"Loading **{tracks[0]['title']}** in the browser player.", done=True)
             elif tool_name == "play_music" and playback_event:
                 await bridge.emit(
-                    text=f"Now playing **{playback_event.get('title') or 'your requested track'}**.",
+                    text=f"Loading **{playback_event.get('title') or 'your requested track'}** in the browser player.",
                     done=True,
                 )
             elif tool_name == "pause_music" and tool_output.startswith("Playback action 'pause'"):
@@ -991,7 +1225,7 @@ async def _run_tracked_direct_tool(
     return ok, output
 
 
-async def _run_research_file_turn(query: str) -> None:
+async def _run_research_file_turn(query: str, user_text: str = "") -> None:
     """Research, synthesize the evidence, then save the synthesized answer."""
     await bridge.emit(status=f"Researching {query} and preparing a text file…", icon="Globe")
     web_ok, web_output = await _run_tracked_direct_tool(
@@ -1024,6 +1258,8 @@ async def _run_research_file_turn(query: str) -> None:
         f"Research {query}, summarize the findings with sources, and save the answer as a text file.",
         observations,
         file_query=query,
+        file_ext=_requested_ext(user_text),
+        file_stem=(_requested_filename(user_text) or "").rsplit(".", 1)[0] or None,
     )
 
 
@@ -1201,7 +1437,6 @@ def _extract_tool_call(raw_text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
         args = _decode_args(tc.get("arguments", tc.get("parameters", tc.get("args", {}))))
         return (name, args) if name else None
 
-    # Some small models wrap the UI frame in {"args": {"status": ..., "tool": ...}}.
     nested_args = parsed.get("args")
     if isinstance(nested_args, dict) and any(
         key in nested_args for key in ("status", "text", "tool", "links", "images", "artifact", "error", "done")
@@ -1463,8 +1698,15 @@ async def _synthesize_and_emit(
     observations: List[Dict[str, Any]],
     *,
     file_query: Optional[str] = None,
+    file_ext: str = ".txt",
+    file_stem: Optional[str] = None,
     failure_detail: Optional[str] = None,
 ) -> None:
+    if file_query and file_ext == ".md":
+        user_request += (
+            " Write the answer as concise, well-structured Markdown notes: a title, short sections with"
+            " bullet points, and a Sources list."
+        )
     links, images = _observation_assets(observations)
     evidence = {
         "observations": observations[:MAX_PLANNED_TOOL_CALLS],
@@ -1512,7 +1754,7 @@ async def _synthesize_and_emit(
         item.get("ok") and (item.get("summary") or item.get("links") or item.get("images"))
         for item in observations
     ):
-        answer += "\n\nI didn't create a text file because the research returned no usable results."
+        answer += "\n\nI didn't create a file because the research returned no usable results."
         file_query = None
 
     if file_query:
@@ -1522,7 +1764,7 @@ async def _synthesize_and_emit(
                 f"- {item['title']}: {item['url']}" for item in links[:6]
             )
         file_id = uuid.uuid4().hex[:8]
-        file_title = f"Research {file_query[:72]}"
+        file_title = file_stem or f"Research {file_query[:72]}"
         await bridge.emit(tool={
             "id": file_id,
             "name": "save_text_file",
@@ -1531,7 +1773,7 @@ async def _synthesize_and_emit(
         })
         try:
             save_output = await asyncio.wait_for(
-                asyncio.to_thread(_save_text_file, file_title, file_content),
+                asyncio.to_thread(_save_text_file, file_title, file_content, file_ext),
                 timeout=15,
             )
             saved = json.loads(save_output)
@@ -1539,7 +1781,7 @@ async def _synthesize_and_emit(
             filename = saved.get("filename")
             if isinstance(download_url, str) and isinstance(filename, str):
                 links = _normalize_links([{"url": download_url, "title": f"Download {filename}"}, *links])
-                answer += f"\n\n[Download the text file]({download_url})"
+                answer += f"\n\n[Download {filename}]({download_url})"
                 await bridge.emit(tool={
                     "id": file_id,
                     "name": "save_text_file",
@@ -1869,7 +2111,7 @@ async def _run_planned_agent_turn(
         if server_name == "music":
             playback_event = _music_playback_event(name, args, raw_output)
             if playback_event:
-                await bridge.send(playback_event)
+                await bridge.send(_music_wire_event(playback_event))
         return index, observation
 
     unique_steps: List[Tuple[int, Dict[str, Any]]] = []
@@ -1957,6 +2199,8 @@ async def _run_planned_agent_turn(
         user_text,
         observations,
         file_query=file_query,
+        file_ext=_requested_ext(user_text),
+        file_stem=(_requested_filename(user_text) or "").rsplit(".", 1)[0] or None,
         failure_detail=(
             ("Could not connect to: " + ", ".join(relevant_connection_errors.values()) + ". " if relevant_connection_errors else "")
             + "The plan is bounded to four actions; any requested result not supported by the evidence is called out in the answer."
@@ -1969,8 +2213,6 @@ async def _connect_mcp_server(server_name: str, params: StdioServerParameters):
     server_stack = AsyncExitStack()
     await server_stack.__aenter__()
     try:
-        # asyncio.wait_for runs its awaitable in a new task. stdio_client owns
-        # an AnyIO task group and must be entered and exited by the same task.
         async with asyncio.timeout(10):
             read, write = await server_stack.enter_async_context(stdio_client(params))
         async with asyncio.timeout(10):
@@ -1998,7 +2240,7 @@ async def run_agent_turn(user_text: str):
             if direct_request[0] == "web-research":
                 file_query = infer_research_file_query(user_text)
                 if file_query:
-                    await _run_research_file_turn(file_query)
+                    await _run_research_file_turn(file_query, user_text)
                     return
             await _run_direct_mcp_turn(*direct_request, server_entries)
             return
@@ -2078,7 +2320,11 @@ def _has_any_provider_key() -> bool:
 if __name__ == "__main__":
     if not _has_any_provider_key():
         raise RuntimeError(
-            "No provider API keys found. Set groq_api / GROQ_API_KEY / api1..api5, "
-            "gem1..gem2, tk, or nova1..nova2 in .env or environment."
+            "No provider credentials found. Configure Groq, Gemini, SambaNova, "
+            "Cerebras, or Copilot keys in the environment or .env file."
         )
-    asyncio.run(bridge.serve(run_agent_turn, music_control=handle_music_control))
+    asyncio.run(bridge.serve(
+        run_agent_turn,
+        music_control=handle_music_control,
+        music_state=handle_music_state,
+    ))

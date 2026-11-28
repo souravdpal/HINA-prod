@@ -14,13 +14,16 @@
 export type ArtifactKind = "html" | "code" | "markdown";
 export interface LinkItem { url: string; title?: string; description?: string }
 export interface MusicTrack { videoId: string; title: string; url: string; artist?: string; duration?: number }
+export type MusicPlayerState = "loading" | "playing" | "paused" | "buffering" | "blocked" | "error" | "ended" | "stopped";
 
 type Frame<T> = T & { done?: boolean };
 
 export type ServerEvent = Frame<
   | { type: "status"; id?: string; label: string; icon?: string }
-  | { type: "music_playback"; state: "playing" | "paused" | "stopped"; videoId: string; title: string; url: string; artist?: string; yt_ui: "hidden" | "show"; tracks?: MusicTrack[]; queueIndex?: number; currentTime?: number; duration?: number; recommendations?: MusicTrack[] }
+  | { type: "music_playback"; state: MusicPlayerState; isPlaying?: boolean; positionSec?: number; durationSec?: number; updatedAt?: number; commandId?: number; videoId: string; title: string; url: string; artist?: string; errorMessage?: string; ytErrorCode?: number; yt_ui: "hidden" | "show"; tracks?: MusicTrack[]; queueIndex?: number; currentTime?: number; duration?: number; recommendations?: MusicTrack[] }
   | { type: "music_control_result"; ok: boolean; error?: string }
+  | { type: "music_search_result"; query: string; tracks: MusicTrack[]; recommendations?: MusicTrack[]; offset?: number; hasMore?: boolean; append?: boolean; error?: string }
+  | { type: "music_recommendations_result"; tracks: MusicTrack[]; offset?: number; hasMore?: boolean; append?: boolean; error?: string }
   | { type: "text"; blockId?: string; delta: string }
   | { type: "tool_call"; callId: string; name: string; args?: Record<string, unknown> }
   | { type: "tool_result"; callId: string; name?: string; ok?: boolean; summary?: string; output?: unknown }
@@ -35,7 +38,8 @@ export type ServerEvent = Frame<
 /** browser -> server */
 export type ClientMessage =
   | { type: "user_message"; id: string; text: string }
-  | { type: "music_control"; action: "pause" | "resume" | "stop" | "next" | "previous" | "sync" | "seek" | "play"; position?: number; videoId?: string }
+  | { type: "music_control"; action: "next" | "previous" | "sync" | "play" | "search" | "recommendations"; videoId?: string; query?: string; offset?: number; limit?: number; append?: boolean }
+  | { type: "music_state"; state: MusicPlayerState; videoId: string; commandId: number; currentTime: number; duration: number | null; errorMessage?: string; ytErrorCode?: number }
   | { type: "cancel" };
 
 /** Strict: only the boolean `true` ends a turn ("true" the string does not). */

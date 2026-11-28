@@ -44,15 +44,15 @@ def _search_images(
 @mcp.tool()
 async def search_images(
     query: str,
-    max_results: int = 12,
+    max_results: int = 50,
     safe_search: Literal["Moderate", "Strict"] = "Moderate",
 ) -> str:
     """Search Bing Images and return image URLs, thumbnails, source pages, and dimensions."""
     cleaned_query = query.strip()
     if not cleaned_query:
         raise ValueError("query must not be empty")
-    if not 1 <= max_results <= 20:
-        raise ValueError("max_results must be between 1 and 20")
+    if not 1 <= max_results <= 50:
+        raise ValueError("max_results must be between 1 and 50")
 
     return await asyncio.to_thread(
         _search_images,

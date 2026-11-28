@@ -2,14 +2,13 @@
 ai_registry.py — Multi-Provider Tiered AI Model Registry & Caller
 ===================================================================
 
-A single-file orchestration layer across THREE active providers
-(verified against live provider docs as of November 2026; GitHub Models
-was permanently retired on 2026-07-30 and removed):
+A single-file orchestration layer across configured providers:
 
-    groq        (env keys: api1, api2, api3, api4, api5)
-    gemini      (env keys: gem1, gem2)                -> google-genai SDK
-    sambanova   (env keys: nova1, nova2)               -> OpenAI-compatible REST
-    open_ai     (env key: open_ai)                     -> OpenAI Responses API
+    groq        (api1..api6 / GROQ_API_KEY)
+    gemini      (gem1..gem6 / GEMINI_API_KEY)          -> google-genai SDK
+    sambanova   (nova1..nova2 / SAMBANOVA_API_KEY)      -> chat completions
+    cerebras    (cb1..cb5 / CEREBRAS_API_KEY)           -> Cerebras SDK
+    copilot     (tk / GITHUB_PAT / Copilot environment) -> Copilot SDK
 
 Instead of registering models "by provider", every provider is broken into
 three TIERS:
@@ -32,22 +31,20 @@ Modes
     Mode.HUMAN        -> LOW tier only  (fast, human chat-style replies)
     Mode.COMMAND      -> LOW tier only  (MCP/tool JSON formatting, groq/flash-lite style)
 
-Failover priority (IMPORTANT, per spec)
-----------------------------------------
-    1) Change MODEL first (walk the tier's model list, possibly across
-       providers) before ever touching API keys.
-    2) Only once EVERY model in the candidate list has been tried and
-       failed/rate-limited do we rotate to the next API key (for providers
-       that have more than one key) and run the whole candidate list again.
+Failover is bounded and key-aware: each provider uses its healthy keys in
+round-robin order, with per-key pacing and cooldowns, then falls through to
+the next provider/model tier. No provider credential is written to logs.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import asyncio
 import hashlib
 import json
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -113,7 +110,7 @@ MODE_TIER_ORDER: dict[Mode, list[Tier]] = {
     Mode.COMMAND: [Tier.LOW],
 }
 
-PROVIDER_ORDER: list[str] = ["open_ai", "groq", "gemini", "sambanova"]
+PROVIDER_ORDER: list[str] = ["groq", "gemini", "sambanova", "cerebras", "copilot"]
 
 
 # --------------------------------------------------------------------------- #
@@ -127,160 +124,91 @@ class ModelSpec:
     tier: Tier
     supports_json_mode: bool = False
     good_for_code: bool = False
+    supports_chat: bool = True
     notes: str = ""
 
 
 class ModelRegistry:
     """
     PROVIDERS[provider_name][tier] -> list[str] of model ids (best first).
-    MODELS[model_id] -> ModelSpec (flattened lookup so picking a model id
-    always tells you the provider + tier too).
+    MODELS[(provider, model_id)] -> ModelSpec; model ids may overlap between
+    providers, so provider identity is part of the registry key.
     """
 
+    MODELS: dict[tuple[str, str], ModelSpec] = {}
+
+    # Groq's speech and Prompt Guard models remain in the provider catalog,
+    # but do not receive ordinary conversation or synthesis requests.
+    GROQ_SPECIAL = {
+        "canopylabs/orpheus-arabic-saudi",
+        "canopylabs/orpheus-v1-english",
+        "meta-llama/llama-prompt-guard-2-22m",
+        "meta-llama/llama-prompt-guard-2-86m",
+    }
+
     PROVIDERS: dict[str, dict[Tier, list[str]]] = {
-        "open_ai": {
-            Tier.PRO: [
-                "gpt-5.5",
-                "gpt-5.5-pro",
-                "gpt-5.4",
-                "gpt-5.4-pro",
-                "gpt-5.4-mini",
-                "gpt-6-astra",
-                "gpt-6.1-sol",
-                "gpt-6-sol",
-                "gpt-6.2-astra",
-                "gpt-6.2-sol",
-                "gpt-6.1-terra",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-                "gpt-5.3-codex",
-                "gpt-5.2",
-                "gpt-5.2-pro",
-                "gpt-5.1",
-                "gpt-5",
-                "gpt-5-pro",
-                "o3",
-                "o3-pro",
-                "gpt-4.1",
-            ],
-            Tier.MID: [
-                "gpt-6-luna",
-                "gpt-6.1-sol-ultrafast",
-                "gpt-5.6-luna",
-                "gpt-5.4-mini",
-                "gpt-5.4-nano",
-                "gpt-4.1",
-                "gpt-4.1-mini",
-                "gpt-5-mini",
-                "gpt-4.1-mini",
-                "gpt-5-nano",
-                "gpt-5.2",
-                "gpt-5.1",
-            ],
-            Tier.LOW: [
-                "gpt-5-nano",
-                "gpt-4.1-mini",
-                "gpt-4o-mini",
-                "gpt-5-chat-latest",
-                "gpt-5.4-nano",
-                "gpt-4.1-mini",
-                "gpt-4o-mini",
-                "gpt-4.1",
-            ],
-        },
         "groq": {
-            Tier.PRO: [
-                "openai/gpt-oss-120b",
-                "llama-3.3-70b-versatile",
-            ],
-            Tier.MID: [],
+            Tier.PRO: ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"],
+            Tier.MID: ["openai/gpt-oss-20b", "openai/gpt-oss-safeguard-20b"],
             Tier.LOW: [
-                "llama-3.1-8b-instant",
+                "qwen/qwen3.8-27b",
                 "openai/gpt-oss-20b",
+                "canopylabs/orpheus-arabic-saudi",
+                "canopylabs/orpheus-v1-english",
+                "meta-llama/llama-prompt-guard-2-22m",
+                "meta-llama/llama-prompt-guard-2-86m",
             ],
         },
         "gemini": {
-            Tier.PRO: [],
-            Tier.MID: [
-                "gemini-3.8-flash",
-                "gemini-3.6-flash",
-            ],
-            Tier.LOW: [
-                "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite",
-            ],
+            Tier.PRO: ["gemini-4-hydrogen", "gemini-3.8-flash"],
+            Tier.MID: ["gemini-3.6-flash", "gemma-4-31b-it", "gemma-4-26b-a4b-it"],
+            Tier.LOW: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
         },
         "sambanova": {
-            Tier.PRO: [],
-            Tier.MID: [
-                "gpt-oss-120b",
-                "MiniMax-M2.7",
-            ],
-            Tier.LOW: [
-                "gemma-4-31B-it",
-            ],
+            Tier.PRO: ["GLM-5.3", "MiniMax-M3.1-Flash"],
+            Tier.MID: ["gpt-oss-120b"],
+            Tier.LOW: ["gemma-4-31B-it"],
+        },
+        "cerebras": {
+            Tier.PRO: ["gpt-oss-120b"],
+            Tier.MID: ["qwen-3.8-27b"],
+            Tier.LOW: ["qwen-3.8-27b"],
+        },
+        "copilot": {
+            Tier.PRO: ["auto"],
+            Tier.MID: [],
+            Tier.LOW: [],
         },
     }
-
-    MODELS: dict[str, ModelSpec] = {}
 
     @classmethod
     def _build(cls):
         if cls.MODELS:
             return
         json_native = {
-            "gpt-5.5",
-            "gpt-5.5-pro",
-            "gpt-5.4",
-            "gpt-5.4-pro",
-            "gpt-5.4-mini",
-            "gpt-5.4-nano",
-            "gpt-6-luna",
-            "gpt-6-astra",
-            "gpt-6.1-sol",
-            "gpt-6.1-sol-ultrafast",
-            "gpt-6-sol",
-            "gpt-6.2-astra",
-            "gpt-6.2-sol",
-            "gpt-6.1-terra",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "gpt-5.3-codex",
-            "gpt-5.2",
-            "gpt-5.2-pro",
-            "gpt-5.1",
-            "gpt-5",
-            "gpt-5-pro",
-            "gpt-5-mini",
-            "gpt-5-nano",
-            "gpt-4.1",
-            "gpt-4.1-mini",
-            "gpt-4o-mini",
-            "gpt-5-chat-latest",
-            "o3",
-            "openai/gpt-oss-120b",
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "openai/gpt-oss-20b",
-            "gpt-oss-120b",
+            "openai/gpt-oss-120b", "openai/gpt-oss-20b", "openai/gpt-oss-safeguard-20b",
+            "qwen/qwen3.8-27b", "gpt-oss-120b", "qwen-3.8-27b",
+            "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite", "gemini-4-hydrogen",
         }
         for provider, tiers in cls.PROVIDERS.items():
             for tier, ids in tiers.items():
                 for mid in ids:
-                    cls.MODELS[mid] = ModelSpec(
+                    special_groq = provider == "groq" and mid in cls.GROQ_SPECIAL
+                    cls.MODELS.setdefault((provider, mid), ModelSpec(
                         id=mid,
                         provider=provider,
                         tier=tier,
                         supports_json_mode=mid in json_native,
                         good_for_code=tier in (Tier.MID, Tier.PRO),
-                    )
+                        supports_chat=not special_groq,
+                    ))
 
     @classmethod
     def candidates(cls, mode: Mode) -> list[ModelSpec]:
         cls._build()
         out: list[ModelSpec] = []
-        seen: set[str] = set()
+        seen: set[tuple[str, str]] = set()
         for tier in MODE_TIER_ORDER.get(mode, [Tier.LOW]):
             provider_models = {
                 provider: cls.PROVIDERS.get(provider, {}).get(tier, [])
@@ -293,10 +221,15 @@ class ModelRegistry:
                     if model_index >= len(models):
                         continue
                     mid = models[model_index]
-                    if mid in seen:
+                    key = (provider, mid)
+                    spec = cls.MODELS[key]
+                    if key in seen or not spec.supports_chat:
                         continue
-                    seen.add(mid)
-                    out.append(cls.MODELS[mid])
+                    seen.add(key)
+                    out.append(spec)
+        copilot = cls.MODELS.get(("copilot", "auto"))
+        if copilot and copilot not in out:
+            out.append(copilot)
         return out
 
 
@@ -586,28 +519,78 @@ def _json_instruction(schema_hint: Optional[Union[dict, str]]) -> str:
 # --------------------------------------------------------------------------- #
 
 class KeyPool:
-    """Round-robin key rotator reading numbered env vars, e.g. api1..api5."""
+    """Deduplicated key rotation with pacing and per-key cooldown tracking."""
 
-    def __init__(self, prefix: str, count: int = 5, extra_first: Optional[str] = None):
+    def __init__(self, env_names: list[str], min_interval: float = 0.15):
         keys: list[str] = []
-        if extra_first:
-            keys.append(extra_first)
-        for i in range(1, count + 1):
-            v = os.environ.get(f"{prefix}{i}")
+        for name in env_names:
+            v = os.environ.get(name)
             if v and v.strip():
-                keys.append(v.strip())
+                clean = v.strip()
+                if clean not in keys:
+                    keys.append(clean)
         self.keys = keys
         self.idx = 0
+        self.min_interval = max(0.0, float(min_interval))
+        self._next_request: dict[str, float] = {}
+        self._provider_next_request = 0.0
+        self._cooldown_until: dict[str, float] = {}
+        self._failures: dict[str, int] = {}
         self._lock = threading.Lock()
 
     def current(self) -> Optional[str]:
         with self._lock:
             return self.keys[self.idx] if self.keys else None
 
+    def ordered(self) -> list[str]:
+        """Return credentials once each, starting at the current round-robin slot."""
+        with self._lock:
+            if not self.keys:
+                return []
+            return self.keys[self.idx:] + self.keys[:self.idx]
+
+    def advance_after(self, key: str) -> None:
+        with self._lock:
+            if key in self.keys:
+                self.idx = (self.keys.index(key) + 1) % len(self.keys)
+
     def rotate(self):
         with self._lock:
             if self.keys:
                 self.idx = (self.idx + 1) % len(self.keys)
+
+    def usable(self, key: str) -> bool:
+        fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        with self._lock:
+            until = self._cooldown_until.get(fingerprint, 0.0)
+            if until <= time.monotonic():
+                self._cooldown_until.pop(fingerprint, None)
+                return True
+            return False
+
+    def pace(self, key: str) -> None:
+        fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._provider_next_request, self._next_request.get(fingerprint, now))
+            self._provider_next_request = start + self.min_interval
+            self._next_request[fingerprint] = start + self.min_interval
+        delay = start - now
+        if delay > 0:
+            time.sleep(delay)
+
+    def cool(self, key: str, seconds: float, *, exponential: bool = True) -> float:
+        fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        with self._lock:
+            failures = self._failures.get(fingerprint, 0) + 1
+            self._failures[fingerprint] = failures
+            multiplier = min(2 ** (failures - 1), 8) if exponential else 1
+            duration = min(300.0, max(1.0, float(seconds)) * multiplier)
+            duration += random.uniform(0.05, min(1.0, duration * 0.1))
+            self._cooldown_until[fingerprint] = max(
+                self._cooldown_until.get(fingerprint, 0.0), time.monotonic() + duration
+            )
+            return duration
 
     def __len__(self):
         return len(self.keys)
@@ -638,31 +621,31 @@ class AIResult:
 class AICaller:
     GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
     SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
-    OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 
     def __init__(
         self,
         temperature: float = 0.4,
         max_tokens: int = 4096,
-        request_timeout: int = 60,
+        request_timeout: int = 25,
     ):
         self.temperature = temperature
         self.max_tokens = max_tokens
-        self.request_timeout = request_timeout
+        self.request_timeout = max(3, min(25, int(request_timeout)))
         try:
-            self.max_attempts = min(20, max(1, int(os.getenv("AI_MAX_MODEL_ATTEMPTS", "12"))))
+            self.max_attempts = min(32, max(1, int(os.getenv("AI_MAX_MODEL_ATTEMPTS", "24"))))
         except ValueError:
-            self.max_attempts = 12
+            self.max_attempts = 24
         try:
-            self.max_key_passes = min(3, max(1, int(os.getenv("AI_MAX_KEY_PASSES", "2"))))
+            self.max_call_seconds = max(10, min(120, int(os.getenv("AI_CALL_BUDGET_SECONDS", "45"))))
         except ValueError:
-            self.max_key_passes = 2
+            self.max_call_seconds = 45
 
         self.keypools: dict[str, Any] = {
-            "groq": KeyPool("api", count=5),
-            "gemini": KeyPool("gem", count=2),
-            "sambanova": KeyPool("nova", count=2),
-            "open_ai": KeyPool("open_ai", count=0, extra_first=os.environ.get("open_ai")),
+            "groq": KeyPool(["GROQ_API_KEY", "api1", "api2", "api3", "api4", "api5", "api6"], 0.12),
+            "gemini": KeyPool(["GEMINI_API_KEY", "gem1", "gem2", "gem3", "gem4", "gem5", "gem6"], 0.35),
+            "sambanova": KeyPool(["SAMBANOVA_API_KEY", "nova1", "nova2"], 0.35),
+            "cerebras": KeyPool(["CEREBRAS_API_KEY", "cb1", "cb2", "cb3", "cb4", "cb5"], 1.0),
+            "copilot": KeyPool(["COPILOT_GITHUB_TOKEN", "tk", "GITHUB_PAT", "GITHUB_COPILOT_API_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"], 0.25),
         }
         logger.info(
             "Provider API key counts: %s",
@@ -670,6 +653,12 @@ class AICaller:
         )
         self.cooldowns = CooldownTracker()
         self._invalid_key_fingerprints: set[tuple[str, str]] = set()
+        self._provider_cooldown_until: dict[str, float] = {}
+        self._provider_cooldown_lock = threading.Lock()
+        self._disabled_providers: set[str] = set()
+        self._sdk_clients: dict[tuple[str, str], Any] = {}
+        self._sdk_client_lock = threading.Lock()
+        self._http_local = threading.local()
 
     def call(
         self,
@@ -700,118 +689,105 @@ class AICaller:
         attempts: list[dict] = []
         last_failure_reason: Optional[str] = None
         invalid_key_fingerprints = self._invalid_key_fingerprints
-
-        max_key_passes = min(
-            max((len(p) for p in self.keypools.values() if len(p) > 0), default=1),
-            self.max_key_passes,
-        )
         attempt_budget_used = 0
-        missing_key_providers: set[str] = set()
+        provider_cooldowns: dict[str, float] = {}
+        tried_keys: dict[str, set[str]] = {}
+        deadline = time.monotonic() + self.max_call_seconds
+        self._http_local.deadline = deadline
 
-        def record_attempt(spec: ModelSpec, outcome: dict) -> None:
-            nonlocal attempt_budget_used
-            attempt_log = outcome.get("log", {})
-            attempts.append(attempt_log)
+        def call_model(spec: ModelSpec, request_messages: list[dict], key: str) -> dict:
+            nonlocal attempt_budget_used, last_failure_reason
+            pool = self.keypools[spec.provider]
+            pool.pace(key)
+            if time.monotonic() >= deadline:
+                return {"status": "budget_exhausted", "log": {"model": spec.id, "provider": spec.provider}}
+            attempt_budget_used += 1
+            outcome = self._dispatch(spec, request_messages, format, temperature, max_tokens, key=key)
+            raw_log = outcome.get("log", {})
+            status_code = raw_log.get("status_code")
+            attempts.append({
+                "model": spec.id, "provider": spec.provider,
+                "status_code": status_code, "status": outcome.get("status"),
+            })
             if outcome.get("status") == "ok":
-                return
+                return outcome
 
-            logger.warning("attempt failed: %s", attempt_log)
-            detail = str(attempt_log.get("body") or attempt_log.get("error") or "").lower()
-            status_code = attempt_log.get("status_code")
-            quota_exhausted = "insufficient_quota" in detail
-
-            if outcome.get("status") == "rate_limited":
-                cooldown = outcome.get("cooldown_seconds", 5.0)
-                self.cooldowns.mark(spec.id, cooldown)
-                if quota_exhausted:
-                    return
-
-            invalid_model = (
-                status_code == 404
-                or status_code == 400
-                and "model" in detail
-                and any(phrase in detail for phrase in (
-                    "not found",
-                    "does not exist",
-                    "not available",
-                    "unsupported",
-                    "invalid model",
+            last_failure_reason = (
+                f"{spec.provider} returned HTTP {status_code}"
+                if isinstance(status_code, int) else f"{spec.provider} request failed"
+            )
+            detail = str(raw_log.get("body") or raw_log.get("error") or "").lower()
+            model_key = f"{spec.provider}:{spec.id}"
+            if "not installed" in detail:
+                self._disabled_providers.add(spec.provider)
+            invalid_model = status_code == 404 or (
+                status_code == 400 and "model" in detail and any(phrase in detail for phrase in (
+                    "not found", "does not exist", "not available", "unsupported", "invalid model"
                 ))
             )
             if invalid_model:
-                self.cooldowns.mark(spec.id, 3600.0)
-                return
+                self.cooldowns.mark(model_key, 3600.0)
+            elif outcome.get("status") == "rate_limited":
+                exhausted = "quota" in detail or "insufficient_quota" in detail
+                pool.cool(key, max(10.0 if exhausted else 1.0, outcome.get("cooldown_seconds", 5.0)),
+                          exponential=not exhausted)
+            elif outcome.get("status") == "server_error":
+                pool.cool(key, outcome.get("cooldown_seconds", 2.0))
+            elif status_code == 403 and any(token in detail for token in ("rate", "abuse", "ip", "blocked")):
+                provider_cooldowns[spec.provider] = time.monotonic() + 60.0
+                with self._provider_cooldown_lock:
+                    self._provider_cooldown_until[spec.provider] = time.monotonic() + 60.0
+                pool.cool(key, 60.0)
+            elif outcome.get("status") == "auth_error":
+                rejected = status_code == 401 or any(token in detail for token in (
+                    "invalid_api_key", "incorrect api key", "api_key_invalid", "invalid token"
+                ))
+                if rejected:
+                    fingerprint = (spec.provider, hashlib.sha256(key.encode("utf-8")).hexdigest())
+                    invalid_key_fingerprints.add(fingerprint)
+                    logger.warning("Skipping a rejected %s credential for this process.", spec.provider)
+            logger.warning("Provider attempt failed: provider=%s model=%s status=%s", spec.provider, spec.id, status_code or outcome.get("status"))
+            return outcome
 
-            attempt_budget_used += 1
-
-        for key_pass in range(max_key_passes):
-            if attempt_budget_used >= self.max_attempts:
+        for spec in candidates:
+            if attempt_budget_used >= self.max_attempts or time.monotonic() >= deadline:
                 break
-            if key_pass > 0:
-                for pool in self.keypools.values():
-                    pool.rotate()
-                logger.info("All models exhausted — rotating API keys (pass %d)", key_pass + 1)
+            if spec.provider in self._disabled_providers:
+                continue
+            if time.monotonic() < provider_cooldowns.get(spec.provider, 0.0):
+                continue
+            with self._provider_cooldown_lock:
+                if time.monotonic() < self._provider_cooldown_until.get(spec.provider, 0.0):
+                    continue
+            if self.cooldowns.is_cooling(f"{spec.provider}:{spec.id}"):
+                continue
 
-            configured_fingerprints = {
-                (provider, hashlib.sha256(key.encode("utf-8")).hexdigest())
-                for provider, pool in self.keypools.items()
-                for key in pool.keys
-            }
-            if configured_fingerprints and configured_fingerprints.issubset(invalid_key_fingerprints):
-                last_failure_reason = "all configured API keys were rejected"
-                break
+            pool = self.keypools.get(spec.provider)
+            if not pool:
+                continue
 
-            for spec in candidates:
-                if attempt_budget_used >= self.max_attempts:
+            for key in pool.ordered():
+                if attempt_budget_used >= self.max_attempts or time.monotonic() >= deadline:
                     break
-                if self.cooldowns.is_cooling(spec.id):
-                    continue
-
-                pool = self.keypools.get(spec.provider)
-                if not pool or not pool.current():
-                    if spec.provider not in missing_key_providers:
-                        logger.warning(
-                            "No API key configured for provider '%s'; skipping its models.",
-                            spec.provider,
-                        )
-                        missing_key_providers.add(spec.provider)
-                    continue
-
-                key = pool.current()
                 key_fingerprint = (spec.provider, hashlib.sha256(key.encode("utf-8")).hexdigest())
-                if key_fingerprint in invalid_key_fingerprints:
+                fingerprint = key_fingerprint[1]
+                if fingerprint in tried_keys.setdefault(spec.provider, set()):
+                    continue
+                if key_fingerprint in invalid_key_fingerprints or not pool.usable(key):
                     continue
 
-                outcome = self._dispatch(spec, messages, format, temperature, max_tokens)
-                record_attempt(spec, outcome)
-
+                outcome = call_model(spec, messages, key)
+                pool.advance_after(key)
                 if outcome["status"] == "ok":
                     return self._finalize(outcome, mode, spec, attempts)
 
-                last_failure_reason = outcome["log"].get("error") or str(outcome["log"])
-
-                if outcome["status"] == "rate_limited":
+                if outcome["status"] in {"rate_limited", "auth_error"}:
+                    tried_keys[spec.provider].add(fingerprint)
+                    if time.monotonic() < provider_cooldowns.get(spec.provider, 0.0):
+                        break
                     continue
 
-                if outcome["status"] == "auth_error":
-                    auth_log = outcome.get("log", {})
-                    auth_detail = str(auth_log.get("body") or auth_log.get("error") or "").lower()
-                    status_code = auth_log.get("status_code")
-                    credential_rejected = (
-                        status_code == 401
-                        or "invalid_api_key" in auth_detail
-                        or "incorrect api key" in auth_detail
-                        or "api_key_invalid" in auth_detail
-                    )
-                    if credential_rejected:
-                        invalid_key_fingerprints.add(key_fingerprint)
-                        logger.warning("Skipping a rejected %s API key for the remaining model attempts.", spec.provider)
-                        continue
-                    continue
-
-                if outcome["status"] == "json_invalid":
-                    if attempt_budget_used >= self.max_attempts:
-                        continue
+                if outcome["status"] == "json_invalid" and attempt_budget_used < self.max_attempts:
                     retry_messages = messages + [
                         {"role": "assistant", "content": outcome.get("raw_text", "")},
                         {
@@ -819,16 +795,14 @@ class AICaller:
                             "content": "That was not valid JSON. Return ONLY valid JSON, nothing else.",
                         },
                     ]
-                    retry_outcome = self._dispatch(
-                        spec, retry_messages, format, temperature, max_tokens
-                    )
-                    record_attempt(spec, retry_outcome)
+                    retry_outcome = call_model(spec, retry_messages, key)
                     if retry_outcome["status"] == "ok":
                         return self._finalize(retry_outcome, mode, spec, attempts)
-                    last_failure_reason = retry_outcome["log"].get("error") or last_failure_reason
-                    continue
-
-                continue
+                    if retry_outcome["status"] in {"rate_limited", "auth_error"}:
+                        tried_keys[spec.provider].add(fingerprint)
+                # A model error (for example, an unsupported model ID) should
+                # fall through to the next model without burning every key.
+                break
 
         detail = f" ({last_failure_reason})" if last_failure_reason else ""
         return AIResult(
@@ -841,193 +815,40 @@ class AICaller:
     # Dispatch
     # ------------------------------------------------------------------ #
 
-    def _dispatch(self, spec: ModelSpec, messages, format, temperature, max_tokens) -> dict:
-        if spec.provider == "open_ai":
-            return self._call_openai_responses(
-                spec,
-                messages,
-                format,
-                temperature,
-                max_tokens,
-                key=self.keypools["open_ai"].current(),
-            )
+    def _dispatch(self, spec: ModelSpec, messages, format, temperature, max_tokens, *, key: Optional[str] = None) -> dict:
         if spec.provider == "groq":
-            return self._call_openai_style(
+            return self._call_chat_completions(
                 spec,
                 messages,
                 format,
                 temperature,
                 max_tokens,
                 url=self.GROQ_URL,
-                key=self.keypools["groq"].current(),
+                key=key,
             )
         if spec.provider == "sambanova":
-            return self._call_openai_style(
+            return self._call_chat_completions(
                 spec,
                 messages,
                 format,
                 temperature,
                 max_tokens,
                 url=self.SAMBANOVA_URL,
-                key=self.keypools["sambanova"].current(),
+                key=key,
             )
         if spec.provider == "gemini":
-            return self._call_gemini(spec, messages, format, temperature, max_tokens)
+            return self._call_gemini(spec, messages, format, temperature, max_tokens, key=key)
+        if spec.provider == "cerebras":
+            return self._call_cerebras(spec, messages, format, temperature, max_tokens, key=key)
+        if spec.provider == "copilot":
+            return self._call_copilot(spec, messages, format, temperature, max_tokens, key=key)
 
         return {
             "status": "error",
             "log": {"model": spec.id, "provider": spec.provider, "error": "unknown_provider"},
         }
 
-    def _call_openai_responses(
-        self,
-        spec: ModelSpec,
-        messages,
-        format,
-        temperature,
-        max_tokens,
-        *,
-        key: Optional[str],
-    ) -> dict:
-        if not key:
-            return {
-                "status": "error",
-                "log": {"model": spec.id, "provider": spec.provider, "error": "missing_api_key"},
-            }
-
-        instructions = "\n\n".join(
-            str(message.get("content", ""))
-            for message in messages
-            if isinstance(message, dict) and message.get("role") == "system"
-        )
-        input_items = [
-            {
-                "role": message.get("role", "user"),
-                "content": str(message.get("content", "")),
-            }
-            for message in messages
-            if isinstance(message, dict) and message.get("role") != "system"
-        ]
-
-        payload: dict[str, Any] = {
-            "model": spec.id,
-            "input": input_items,
-            "instructions": instructions,
-            "max_output_tokens": max_tokens or self.max_tokens,
-            "store": True,
-        }
-        if format == Format.JSON:
-            payload["text"] = {"format": {"type": "json_object"}}
-
-        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-
-        try:
-            resp = requests.post(
-                self.OPENAI_RESPONSES_URL,
-                headers=headers,
-                json=payload,
-                timeout=self.request_timeout,
-            )
-        except (requests.Timeout, requests.ConnectionError) as e:
-            return {
-                "status": "server_error",
-                "cooldown_seconds": 3.0,
-                "log": {
-                    "model": spec.id,
-                    "provider": spec.provider,
-                    "error": f"{type(e).__name__}: {e}",
-                },
-            }
-        except requests.RequestException as e:
-            return {
-                "status": "error",
-                "log": {"model": spec.id, "provider": spec.provider, "error": str(e)},
-            }
-
-        if resp.status_code == 429:
-            cooldown = self.cooldowns.parse_retry_after(dict(resp.headers))
-            body = resp.text[:300]
-            if "insufficient_quota" in body.lower():
-                cooldown = max(cooldown, 3600.0)
-            return {
-                "status": "rate_limited",
-                "cooldown_seconds": cooldown,
-                "log": {
-                    "model": spec.id,
-                    "provider": spec.provider,
-                    "status_code": 429,
-                    "cooldown": cooldown,
-                    "body": body,
-                },
-            }
-        if resp.status_code in (500, 502, 503, 504):
-            return {
-                "status": "server_error",
-                "cooldown_seconds": 3.0,
-                "log": {
-                    "model": spec.id,
-                    "provider": spec.provider,
-                    "status_code": resp.status_code,
-                    "body": resp.text[:300],
-                },
-            }
-        if resp.status_code in (401, 403):
-            return {
-                "status": "auth_error",
-                "log": {
-                    "model": spec.id,
-                    "provider": spec.provider,
-                    "status_code": resp.status_code,
-                    "body": resp.text[:300],
-                },
-            }
-        if resp.status_code >= 400:
-            return {
-                "status": "error",
-                "log": {
-                    "model": spec.id,
-                    "provider": spec.provider,
-                    "status_code": resp.status_code,
-                    "body": resp.text[:500],
-                },
-            }
-
-        try:
-            data = resp.json()
-        except (ValueError, requests.exceptions.JSONDecodeError) as e:
-            return {
-                "status": "error",
-                "log": {
-                    "model": spec.id,
-                    "provider": spec.provider,
-                    "status_code": resp.status_code,
-                    "error": f"invalid_json_response: {e}",
-                    "body": resp.text[:300],
-                },
-            }
-
-        text = data.get("output_text")
-        if not isinstance(text, str) or not text.strip():
-            parts: list[str] = []
-            for item in data.get("output", []) if isinstance(data, dict) else []:
-                if not isinstance(item, dict):
-                    continue
-                for content in item.get("content", []) if isinstance(item.get("content"), list) else []:
-                    if isinstance(content, dict) and content.get("type") in ("output_text", "text"):
-                        value = content.get("text")
-                        if isinstance(value, str):
-                            parts.append(value)
-            text = "".join(parts)
-
-        if not text.strip():
-            return {
-                "status": "error",
-                "log": {"model": spec.id, "provider": spec.provider, "error": "empty_content"},
-            }
-
-        return self._format_outcome(spec, text, data, format)
-
-    def _call_openai_style(
+    def _call_chat_completions(
         self,
         spec: ModelSpec,
         messages,
@@ -1054,10 +875,16 @@ class AICaller:
             payload["response_format"] = {"type": "json_object"}
 
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        proxies = self._provider_proxies(spec.provider)
 
         try:
-            resp = requests.post(
-                url, headers=headers, json=payload, timeout=self.request_timeout
+            session = getattr(self._http_local, "session", None)
+            if session is None:
+                session = requests.Session()
+                self._http_local.session = session
+            resp = session.post(
+                url, headers=headers, json=payload, timeout=self._effective_timeout(),
+                proxies=proxies or None,
             )
         except (requests.Timeout, requests.ConnectionError) as e:
             return {
@@ -1168,84 +995,184 @@ class AICaller:
 
         return self._format_outcome(spec, text, data, format)
 
-    def _call_gemini(
-        self, spec: ModelSpec, messages, format, temperature, max_tokens, _retry: int = 0
-    ) -> dict:
+    @staticmethod
+    def _provider_proxies(provider: str) -> dict[str, str]:
+        prefix = re.sub(r"[^A-Z0-9]", "_", provider.upper())
+        proxies = {}
+        for scheme in ("http", "https"):
+            proxy = os.getenv(f"{prefix}_{scheme.upper()}_PROXY")
+            if proxy:
+                proxies[scheme] = proxy
+        return proxies
+
+    def _effective_timeout(self) -> float:
+        deadline = getattr(self._http_local, "deadline", None)
+        remaining = deadline - time.monotonic() if deadline is not None else self.request_timeout
+        return max(1.0, min(float(self.request_timeout), remaining))
+
+    def _cached_sdk_client(self, provider: str, key: str, factory, *, variant: str = ""):
+        fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        cache_key = (provider, f"{fingerprint}:{variant}")
+        with self._sdk_client_lock:
+            client = self._sdk_clients.get(cache_key)
+            if client is None:
+                client = factory()
+                self._sdk_clients[cache_key] = client
+            return client
+
+    def _call_gemini(self, spec: ModelSpec, messages, format, temperature, max_tokens, *, key: Optional[str]) -> dict:
+        if not key:
+            return {"status": "error", "log": {"model": spec.id, "provider": "gemini", "error": "missing_api_key"}}
         try:
             from google import genai
         except ImportError:
-            return {
-                "status": "error",
-                "log": {"model": spec.id, "provider": "gemini", "error": "google-genai not installed"},
-            }
+            return {"status": "error", "log": {"model": spec.id, "provider": "gemini", "error": "google-genai not installed"}}
 
-        key = self.keypools["gemini"].current()
-        if not key:
-            return {
-                "status": "error",
-                "log": {"model": spec.id, "provider": "gemini", "error": "no api key configured"},
-            }
-
-        system_msg = "\n".join(m["content"] for m in messages if m["role"] == "system")
-        user_msg = "\n".join(m["content"] for m in messages if m["role"] != "system")
+        system_msg = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
+        user_msg = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") != "system")
         full_input = (system_msg + "\n\n" + user_msg).strip()
+        try:
+            proxy = self._provider_proxies("gemini").get("https") or self._provider_proxies("gemini").get("http")
+            timeout_seconds = self._effective_timeout()
+            timeout_ms = max(1000, int(timeout_seconds * 1000))
+
+            def make_client():
+                from google.genai import types
+                if not proxy:
+                    options = types.HttpOptions(timeout=timeout_ms)
+                else:
+                    options = types.HttpOptions(
+                        timeout=timeout_ms,
+                        client_args={"proxy": proxy},
+                        async_client_args={"proxy": proxy},
+                    )
+                return genai.Client(api_key=key, http_options=options)
+
+            client = self._cached_sdk_client("gemini", key, make_client, variant=str(timeout_ms))
+            if spec.id.startswith("gemma-"):
+                response = client.models.generate_content(model=spec.id, contents=full_input)
+                text = getattr(response, "text", None)
+                raw = {"model": spec.id}
+            else:
+                interaction = client.interactions.create(model=spec.id, input=full_input)
+                text = getattr(interaction, "output_text", None)
+                raw = {"interaction_id": getattr(interaction, "id", None)}
+            if not isinstance(text, str) or not text.strip():
+                return {"status": "error", "log": {"model": spec.id, "provider": "gemini", "error": "empty_content"}}
+        except Exception as error:
+            message = str(error)
+            status_code = self._extract_status_code(error, message)
+            upper = message.upper()
+            status = "rate_limited" if status_code == 429 or "RESOURCE_EXHAUSTED" in upper else (
+                "auth_error" if status_code in (401, 403) or "API_KEY_INVALID" in upper else (
+                    "server_error" if status_code in (500, 502, 503, 504) or "UNAVAILABLE" in upper else "error"
+                )
+            )
+            return {
+                "status": status,
+                "cooldown_seconds": self.cooldowns.parse_retry_after(getattr(error, "headers", {}) or {}),
+                "log": {"model": spec.id, "provider": "gemini", "status_code": status_code, "error": message[:300]},
+            }
+        return self._format_outcome(spec, text, raw, format)
+
+    def _call_cerebras(self, spec: ModelSpec, messages, format, temperature, max_tokens, *, key: Optional[str]) -> dict:
+        if not key:
+            return {"status": "error", "log": {"model": spec.id, "provider": "cerebras", "error": "missing_api_key"}}
+        try:
+            from cerebras.cloud.sdk import Cerebras
+        except ImportError:
+            return {"status": "error", "log": {"model": spec.id, "provider": "cerebras", "error": "cerebras_cloud_sdk not installed"}}
+        try:
+            proxy = self._provider_proxies("cerebras").get("https") or self._provider_proxies("cerebras").get("http")
+
+            def make_client():
+                if not proxy:
+                    return Cerebras(api_key=key, max_retries=0)
+                from cerebras.cloud.sdk import DefaultHttpxClient
+                return Cerebras(api_key=key, max_retries=0, http_client=DefaultHttpxClient(proxy=proxy))
+
+            client = self._cached_sdk_client("cerebras", key, make_client)
+            request = {
+                "model": spec.id,
+                "messages": messages,
+                "temperature": temperature if temperature is not None else self.temperature,
+                "max_tokens": max_tokens or self.max_tokens,
+            }
+            if format == Format.JSON and spec.supports_json_mode:
+                request["response_format"] = {"type": "json_object"}
+            result = client.with_options(timeout=self._effective_timeout()).chat.completions.create(**request)
+            text = result.choices[0].message.content
+            if not isinstance(text, str) or not text.strip():
+                return {"status": "error", "log": {"model": spec.id, "provider": "cerebras", "error": "empty_content"}}
+            raw = result.model_dump() if hasattr(result, "model_dump") else {"model": spec.id}
+        except Exception as error:
+            message = str(error)
+            status_code = self._extract_status_code(error, message)
+            status = "rate_limited" if status_code == 429 else (
+                "auth_error" if status_code in (401, 403) else (
+                    "server_error" if status_code in (500, 502, 503, 504) else "error"
+                )
+            )
+            headers = getattr(getattr(error, "response", None), "headers", {}) or {}
+            return {
+                "status": status,
+                "cooldown_seconds": self.cooldowns.parse_retry_after(headers),
+                "log": {"model": spec.id, "provider": "cerebras", "status_code": status_code, "error": message[:300]},
+            }
+        return self._format_outcome(spec, text, raw, format)
+
+    def _call_copilot(self, spec: ModelSpec, messages, format, temperature, max_tokens, *, key: Optional[str]) -> dict:
+        if not key:
+            return {"status": "error", "log": {"model": spec.id, "provider": "copilot", "error": "missing_token"}}
+        try:
+            from copilot import CopilotClient
+        except ImportError:
+            return {"status": "error", "log": {"model": spec.id, "provider": "copilot", "error": "microsoft-copilot-sdk not installed"}}
+        prompt = "\n\n".join(
+            f"{message.get('role', 'user').upper()}: {message.get('content', '')}"
+            for message in messages
+        )
+        async def run_request() -> str:
+            client = CopilotClient(mode="empty")
+            try:
+                await asyncio.wait_for(client.start(), timeout=self._effective_timeout())
+                session = await asyncio.wait_for(
+                    client.create_session(
+                        model=spec.id,
+                        github={"token": key},
+                        tools={"available_tools": []},
+                    ),
+                    timeout=self._effective_timeout(),
+                )
+                response = await asyncio.wait_for(
+                    session.send_and_wait(prompt), timeout=self._effective_timeout()
+                )
+                data = getattr(response, "data", None)
+                return str(getattr(data, "content", "") or "")
+            finally:
+                try:
+                    await asyncio.wait_for(client.stop(), timeout=5.0)
+                except Exception:
+                    pass
 
         try:
-            client = genai.Client(api_key=key)
-            interaction = client.interactions.create(model=spec.id, input=full_input)
-            text = getattr(interaction, "output_text", None)
-            if not text or not str(text).strip():
-                return {
-                    "status": "error",
-                    "log": {"model": spec.id, "provider": "gemini", "error": "empty response"},
-                }
-        except Exception as e:
-            msg = str(e)
-            status_code = self._extract_status_code(e, msg)
-
-            if status_code == 429 or "RESOURCE_EXHAUSTED" in msg.upper():
-                return {
-                    "status": "rate_limited",
-                    "cooldown_seconds": 5.0,
-                    "log": {
-                        "model": spec.id,
-                        "provider": "gemini",
-                        "status_code": status_code,
-                        "error": msg[:300],
-                    },
-                }
-            if status_code in (401, 403) or "PERMISSION_DENIED" in msg.upper() or "API_KEY_INVALID" in msg.upper():
-                return {
-                    "status": "auth_error",
-                    "log": {
-                        "model": spec.id,
-                        "provider": "gemini",
-                        "status_code": status_code,
-                        "error": msg[:300],
-                    },
-                }
-            if status_code in (500, 502, 503, 504) or "DEADLINE_EXCEEDED" in msg.upper() or "UNAVAILABLE" in msg.upper():
-                if _retry < 1:
-                    time.sleep(1.5)
-                    return self._call_gemini(
-                        spec, messages, format, temperature, max_tokens, _retry=_retry + 1
-                    )
-                return {
-                    "status": "server_error",
-                    "cooldown_seconds": 3.0,
-                    "log": {
-                        "model": spec.id,
-                        "provider": "gemini",
-                        "status_code": status_code,
-                        "error": msg[:300],
-                    },
-                }
+            text = asyncio.run(run_request())
+            if not text.strip():
+                return {"status": "error", "log": {"model": spec.id, "provider": "copilot", "error": "empty_content"}}
+        except Exception as error:
+            message = str(error)
+            status_code = self._extract_status_code(error, message)
+            status = "rate_limited" if status_code == 429 else (
+                "auth_error" if status_code in (401, 403) else (
+                    "server_error" if status_code in (500, 502, 503, 504) else "error"
+                )
+            )
             return {
-                "status": "error",
-                "log": {"model": spec.id, "provider": "gemini", "error": msg[:300]},
+                "status": status,
+                "cooldown_seconds": self.cooldowns.parse_retry_after(getattr(error, "headers", {}) or {}),
+                "log": {"model": spec.id, "provider": "copilot", "status_code": status_code, "error": message[:300]},
             }
-
-        return self._format_outcome(spec, str(text), {"raw": "gemini interaction"}, format)
+        return self._format_outcome(spec, text, {"sdk": "microsoft-copilot-sdk"}, format)
 
     @staticmethod
     def _extract_status_code(exc: Exception, msg: str) -> Optional[int]:

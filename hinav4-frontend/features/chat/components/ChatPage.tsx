@@ -56,7 +56,15 @@ function Shell() {
           tracks={chat.state.musicRecommendations}
           disabled={connection !== "open"}
           pending={chat.state.musicControlPending}
-          onPlay={(videoId) => chat.controlMusic("play", undefined, videoId)}
+          onPlay={(videoId) => chat.controlMusic("play", videoId)}
+          searchResults={chat.state.musicSearchResults}
+          searchPending={chat.state.musicSearchPending}
+          searchHasMore={chat.state.musicSearchHasMore}
+          searchError={chat.state.musicSearchError}
+          onSearch={chat.searchMusic}
+          recommendationsHasMore={chat.state.musicRecommendationsHasMore}
+          recommendationsPending={chat.state.musicRecommendationsPending}
+          onLoadMoreRecommendations={chat.loadMoreRecommendations}
         />
         <div className="sidebar-spacer" />
         <div className="sidebar-account">
@@ -91,6 +99,7 @@ function Shell() {
             pending={chat.state.musicControlPending}
             controlError={chat.state.musicControlError}
             onControl={chat.controlMusic}
+            reportMusicState={chat.reportMusicState}
           />
         </div>
         <Composer
