@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ChevronRight, Image as ImageIcon, Music2, Search, Send, Server, Square } from "lucide-react";
+import { ChevronRight, FileUp, Image as ImageIcon, Music2, Search, Send, Server, Square } from "lucide-react";
 import type { Connection, Phase } from "../state";
 
 interface McpServerOption {
@@ -40,12 +40,15 @@ export function Composer({ phase, connection, onSubmit, onStop }: Props) {
   const [servers, setServers] = useState<McpServerOption[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [catalogError, setCatalogError] = useState("");
+  const [fileStatus, setFileStatus] = useState("");
   const ta = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const locked = phase !== "idle";
   const mention = getMention(text, caretPosition);
   const showPicker = Boolean(mention && mention.key !== dismissedMention && !locked);
+  const serverList = Array.isArray(servers) ? servers : [];
   const matchingServers = mention
-    ? servers.filter((server) => `${server.name} ${server.label}`.toLowerCase().includes(mention.query.toLowerCase()))
+    ? serverList.filter((server) => `${server.name} ${server.label}`.toLowerCase().includes(mention.query.toLowerCase()))
     : [];
   const selectableServers = matchingServers.filter((server) => server.enabled && server.direct);
   const selectedServerIndex = Math.min(activeServerIndex, Math.max(0, selectableServers.length - 1));
@@ -72,7 +75,7 @@ export function Composer({ phase, connection, onSubmit, onStop }: Props) {
   const submit = () => {
     const t = text.trim();
     if (!t || locked) return;
-    if (onSubmit(t)) { setText(""); if (ta.current) ta.current.style.height = "auto"; }
+    if (onSubmit(t)) { setText(""); setFileStatus(""); if (ta.current) ta.current.style.height = "auto"; }
   };
 
   const chooseServer = (server: McpServerOption) => {
@@ -87,6 +90,25 @@ export function Composer({ phase, connection, onSubmit, onStop }: Props) {
       ta.current?.focus();
       ta.current?.setSelectionRange(nextCursor, nextCursor);
     });
+  };
+
+  const uploadPdf = async (file?: File) => {
+    if (!file) return;
+    setFileStatus("Uploading PDF…");
+    const form = new FormData();
+    form.set("file", file);
+    try {
+      const response = await fetch("/api/uploads", { method: "POST", body: form });
+      const result = await response.json() as { filename?: string; error?: string };
+      if (!response.ok || !result.filename) throw new Error(result.error || "Could not upload PDF.");
+      const prompt = `Read and summarize the uploaded PDF ${result.filename}`;
+      setText(prompt);
+      setCaretPosition(prompt.length);
+      setFileStatus(`PDF ready: ${result.filename}`);
+      requestAnimationFrame(() => { ta.current?.focus(); ta.current?.setSelectionRange(prompt.length, prompt.length); });
+    } catch (error) {
+      setFileStatus(error instanceof Error ? error.message : "Could not upload PDF.");
+    }
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -192,11 +214,13 @@ export function Composer({ phase, connection, onSubmit, onStop }: Props) {
             onKeyUp={(e) => setCaretPosition(e.currentTarget.selectionStart)}
             onKeyDown={handleKeyDown}
           />
+          <input ref={fileInput} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { void uploadPdf(event.currentTarget.files?.[0]); event.currentTarget.value = ""; }} />
+          {!locked && <button type="button" className="btn-upload" onClick={() => fileInput.current?.click()} aria-label="Upload PDF" title="Upload PDF"><FileUp size={16} /></button>}
           {locked
             ? <button type="button" className="btn-stop" onClick={onStop} aria-label="Stop"><Square size={15} fill="currentColor" /></button>
             : <button type="button" className="btn-send" onClick={submit} disabled={!text.trim()} aria-label="Send"><Send size={16} /></button>}
         </div>
-        <p className="hint" data-warn={phase === "stalled"}>{hint}</p>
+        <p className="hint" data-warn={phase === "stalled"}>{fileStatus || hint}</p>
       </div>
     </div>
   );

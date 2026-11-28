@@ -7,3 +7,4 @@ __pycache__/
 **/music_data.db
 **/music_data.db-shm
 **/music_data.db-wal
+**/conversation_history.sqlite3*

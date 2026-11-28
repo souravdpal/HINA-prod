@@ -1,3 +1,6 @@
 google-genai
 cerebras_cloud_sdk
 microsoft-copilot-sdk
+pypdf
+reportlab
+groq

@@ -204,27 +204,52 @@ class BingImageScraper:
 
             try:
                 raw_meta = el.get_attribute("m")
-                if not raw_meta:
-                    continue
-
-                meta = json.loads(raw_meta)
+                try:
+                    meta = json.loads(raw_meta) if raw_meta else {}
+                except json.JSONDecodeError:
+                    meta = {}
                 media_url = meta.get("murl") or meta.get("turl")
+                thumbnail_url = meta.get("turl")
+                if not media_url:
+                    # Bing occasionally renders a usable thumbnail before its
+                    # metadata attribute becomes available. Keep those results
+                    # so one search can still fill the requested gallery.
+                    try:
+                        image = el.find_element(By.CSS_SELECTOR, "img")
+                        thumbnail_url = next(
+                            (
+                                candidate for candidate in (
+                                    image.get_attribute("src"),
+                                    image.get_attribute("data-src"),
+                                    image.get_attribute("data-original"),
+                                )
+                                if isinstance(candidate, str) and candidate.startswith(("http://", "https://"))
+                            ),
+                            None,
+                        )
+                        media_url = thumbnail_url
+                    except (WebDriverException, StaleElementReferenceException):
+                        continue
 
-                if not media_url or media_url in seen_urls:
+                if (
+                    not isinstance(media_url, str)
+                    or not media_url.startswith(("http://", "https://"))
+                    or media_url in seen_urls
+                ):
                     continue
 
                 seen_urls.add(media_url)
                 results.append(
                     ImageResult(
                         image_url=media_url,
-                        thumbnail_url=meta.get("turl"),
+                        thumbnail_url=thumbnail_url,
                         source_page_url=meta.get("purl"),
                         title=meta.get("t"),
                         width=meta.get("mw"),
                         height=meta.get("mh"),
                     )
                 )
-            except (json.JSONDecodeError, StaleElementReferenceException):
+            except (json.JSONDecodeError, StaleElementReferenceException, WebDriverException):
                 continue
 
         logger.info(f"Successfully extracted {len(results)} unique image URLs.")

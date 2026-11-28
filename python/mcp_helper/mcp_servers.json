@@ -8,6 +8,7 @@
         "directMode": "search",
         "hint": "@web-research followed by your search query"
       },
+      "skillPath": "skills/research.md",
       "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
       "args": ["/home/sourav/hina_v4/python/mcp_helper/search_mcp.py"],
       "env": {}
@@ -19,6 +20,7 @@
         "description": "Connect to Notion (currently disabled).",
         "hint": "Enable this server in mcp_servers.json to connect."
       },
+      "skillPath": "skills/notion.md",
       "command": "npx",
       "args": ["-y", "@notionhq/notion-mcp-server"],
       "env": {
@@ -32,6 +34,7 @@
         "description": "Connect to GitHub (currently disabled).",
         "hint": "Enable this server in mcp_servers.json to connect."
       },
+      "skillPath": "skills/github.md",
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-github"],
       "env": {
@@ -46,6 +49,7 @@
         "directMode": "music",
         "hint": "@music followed by a song, artist, pause, resume, or stop"
       },
+      "skillPath": "skills/music.md",
       "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
       "args": ["/home/sourav/hina_v4/python/mcp_helper/music_mcp.py"],
       "env": {
@@ -60,6 +64,7 @@
         "directMode": "images",
         "hint": "@image-search followed by an image query"
       },
+      "skillPath": "skills/image-search.md",
       "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
       "args": ["/home/sourav/hina_v4/python/mcp_helper/image_mcp.py"],
       "env": {}
@@ -71,6 +76,7 @@
         "description": "Internal chat output bridge used by Hina.",
         "hint": "This server is reserved for internal chat output."
       },
+      "skillPath": "skills/ui-output.md",
       "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
       "args": [
         "/home/sourav/hina_v4/python/mcp_helper/hina_ui_mcp.py"
@@ -79,6 +85,30 @@
         "HINA_UI_WS": "ws://127.0.0.1:8787/agent",
         "PYTHONUNBUFFERED": "1"
       }
+    },
+    "file-tools": {
+      "enabled": true,
+      "ui": {
+        "label": "Files and artifacts",
+        "description": "Create and read files, PDFs, and ZIP archives.",
+        "hint": "Ask to create, read, or package a file."
+      },
+      "skillPath": "skills/files.md",
+      "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
+      "args": ["/home/sourav/hina_v4/python/mcp_helper/tools/file_tools.py"],
+      "env": {"HINA_UI_WS": "ws://127.0.0.1:8787/agent"}
+    },
+    "memory": {
+      "enabled": true,
+      "ui": {
+        "label": "Conversation memory",
+        "description": "Search past conversations and save requested long-term memories.",
+        "hint": "Ask about a past conversation, decision, or remembered preference."
+      },
+      "skillPath": "skills/memory.md",
+      "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
+      "args": ["/home/sourav/hina_v4/python/mcp_helper/tools/memory.py"],
+      "env": {}
     }
   }
 }
