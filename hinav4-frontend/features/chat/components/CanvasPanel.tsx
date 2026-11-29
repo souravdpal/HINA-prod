@@ -1,22 +1,22 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Monitor, RotateCw, Smartphone, Tablet, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy, Download, Monitor, RotateCw, Smartphone, Tablet, X } from "lucide-react";
 import { useCanvas } from "../canvas-context";
 import { useModelConfig } from "../config-context";
 import { CodeBlock } from "../rich/CodeBlock";
 import { RichText } from "../rich/RichText";
 
-export function CanvasPanel() {
-  const { doc, close } = useCanvas();
+export function CanvasPanel({ onClose }: { onClose?: () => void }) {
+  const { doc, documents, select, close } = useCanvas();
   const { config } = useModelConfig();
-  const [tab, setTab] = useState<"preview" | "source">("preview");
+  const [tab, setTab] = useState<"preview" | "code" | "diff">("preview");
   const [copied, setCopied] = useState(false);
   const [refreshCount, setRefreshCount] = useState(0);
   const [viewport, setViewport] = useState<"wide" | "tablet" | "mobile">("wide");
   const [previewError, setPreviewError] = useState("");
   const [previewReady, setPreviewReady] = useState(false);
   const preview = useRef<HTMLIFrameElement>(null);
-  useEffect(() => { setTab("preview"); }, [doc?.id]);
+  useEffect(() => { setTab(doc?.kind === "code" ? "code" : "preview"); }, [doc?.id, doc?.kind]);
   useEffect(() => {
     setPreviewError("");
     setPreviewReady(false);
@@ -31,30 +31,46 @@ export function CanvasPanel() {
     return () => window.removeEventListener("message", onMessage);
   }, [doc?.id]);
 
+  const changes = useMemo(() => doc?.previousContent === undefined ? [] : diffLines(doc.previousContent, doc.content), [doc?.previousContent, doc?.content]);
+
   if (!doc || !config.features.canvas) return null;
   const copy = async () => { try { await navigator.clipboard.writeText(doc.content); setCopied(true); setTimeout(() => setCopied(false), 1400); } catch { /* ignore */ } };
+  const download = () => {
+    const extension = doc.kind === "html" ? "html" : doc.kind === "markdown" ? "md" : (doc.language || "txt").replace(/^\./, "");
+    const blob = new Blob([doc.content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    const safeTitle = doc.title.replace(/[^a-z0-9._-]+/gi, "-").replace(/^-+|-+$/g, "") || "hina-artifact";
+    anchor.download = /\.[a-z0-9]{1,8}$/i.test(safeTitle) ? safeTitle : `${safeTitle}.${extension}`;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   return (
     <aside className="canvas" aria-label={doc.title}>
       <header>
-        <strong>{doc.title}</strong>
+        {documents.length > 1
+          ? <select className="canvas-file-select" value={doc.id} aria-label="Choose artifact file" onChange={(event) => select(event.currentTarget.value)}>{documents.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select>
+          : <strong>{doc.title}</strong>}
         {doc.kind === "html" && tab === "preview" && <span className="canvas-preview-state">{previewError ? "Preview error" : previewReady ? "Live preview" : "Loading preview…"}</span>}
-        {doc.kind === "html" && <div className="canvas-actions">
-          {tab === "preview" && <div className="canvas-viewports" role="group" aria-label="Preview width">
+        <div className="canvas-actions">
+          {doc.kind === "html" && tab === "preview" && <div className="canvas-viewports" role="group" aria-label="Preview width">
             <button type="button" aria-pressed={viewport === "wide"} onClick={() => setViewport("wide")} title="Wide preview"><Monitor size={14} /></button>
             <button type="button" aria-pressed={viewport === "tablet"} onClick={() => setViewport("tablet")} title="Tablet preview"><Tablet size={14} /></button>
             <button type="button" aria-pressed={viewport === "mobile"} onClick={() => setViewport("mobile")} title="Mobile preview"><Smartphone size={14} /></button>
           </div>}
-          <div className="tabs" role="tablist">
-            {(["preview", "source"] as const).map((t) => (
-              <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>{t === "preview" ? "Preview" : "Source"}</button>
+          <div className="tabs" role="tablist" aria-label="Artifact view">
+            {(["preview", "code", "diff"] as const).map((t) => (
+              <button key={t} role="tab" aria-selected={tab === t} disabled={(doc.kind === "code" && t === "preview") || (t === "diff" && doc.previousContent === undefined)} onClick={() => setTab(t)}>{t === "preview" ? "Preview" : t === "code" ? "Code" : "Diff"}</button>
             ))}
           </div>
-          {tab === "preview" && <button type="button" onClick={() => setRefreshCount((n) => n + 1)} aria-label="Refresh preview" title="Refresh preview"><RotateCw size={15} /></button>}
-        </div>}
+          {doc.kind === "html" && tab === "preview" && <button type="button" onClick={() => setRefreshCount((n) => n + 1)} aria-label="Refresh preview" title="Refresh preview"><RotateCw size={15} /></button>}
+        </div>
         <span className="spacer" />
-        <button type="button" onClick={copy} aria-label="Copy">{copied ? <Check size={16} /> : <Copy size={16} />}</button>
-        <button type="button" onClick={close} aria-label="Close canvas"><X size={16} /></button>
+        <button type="button" onClick={copy} aria-label="Copy artifact" title="Copy artifact">{copied ? <Check size={16} /> : <Copy size={16} />}</button>
+        <button type="button" onClick={download} aria-label="Download artifact" title="Download artifact"><Download size={16} /></button>
+        <button type="button" onClick={onClose ?? close} aria-label="Close workspace" title="Close workspace"><X size={16} /></button>
       </header>
       <div className="canvas-body">
         {doc.kind === "html" && tab === "preview" && <div className="canvas-preview" data-viewport={viewport}>
@@ -69,12 +85,62 @@ export function CanvasPanel() {
           />
           {previewError && <div className="canvas-preview-error" role="status"><strong>Preview error</strong><span>{previewError}</span></div>}
         </div>}
-        {doc.kind === "html" && tab === "source" && <CodeBlock lang="html" code={doc.content} />}
-        {doc.kind === "markdown" && <RichText text={doc.content} scope={"canvas:" + doc.id} />}
-        {doc.kind === "code" && <CodeBlock lang={doc.language} code={doc.content} />}
+        {doc.kind === "html" && tab === "code" && <CodeBlock lang="html" code={doc.content} />}
+        {doc.kind === "markdown" && tab === "preview" && <RichText text={doc.content} scope={"canvas:" + doc.id} />}
+        {doc.kind === "markdown" && tab === "code" && <CodeBlock lang="markdown" code={doc.content} />}
+        {doc.kind === "code" && tab === "code" && <CodeBlock lang={doc.language} code={doc.content} />}
+        {tab === "diff" && <div className="canvas-diff" aria-label="Artifact changes">{changes.map((line, index) => <div className="canvas-diff-line" data-kind={line.kind} key={`${index}-${line.kind}`}><span>{line.kind === "add" ? "+" : line.kind === "remove" ? "−" : " "}</span><code>{line.text || " "}</code></div>)}</div>}
       </div>
     </aside>
   );
+}
+
+type DiffLine = { kind: "context" | "add" | "remove"; text: string };
+
+function diffLines(before: string, after: string): DiffLine[] {
+  const oldLines = before.split("\n");
+  const newLines = after.split("\n");
+  const rows = oldLines.length + 1;
+  const columns = newLines.length + 1;
+  if (rows * columns > 360_000) {
+    let prefix = 0;
+    while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix += 1;
+    let suffix = 0;
+    while (suffix < oldLines.length - prefix && suffix < newLines.length - prefix && oldLines[oldLines.length - suffix - 1] === newLines[newLines.length - suffix - 1]) suffix += 1;
+    return [
+      ...oldLines.slice(0, prefix).map((text): DiffLine => ({ kind: "context", text })),
+      ...oldLines.slice(prefix, oldLines.length - suffix).map((text): DiffLine => ({ kind: "remove", text })),
+      ...newLines.slice(prefix, newLines.length - suffix).map((text): DiffLine => ({ kind: "add", text })),
+      ...oldLines.slice(oldLines.length - suffix).map((text): DiffLine => ({ kind: "context", text })),
+    ];
+  }
+
+  const matrix = Array.from({ length: rows }, () => new Uint32Array(columns));
+  for (let oldIndex = oldLines.length - 1; oldIndex >= 0; oldIndex -= 1) {
+    for (let newIndex = newLines.length - 1; newIndex >= 0; newIndex -= 1) {
+      matrix[oldIndex][newIndex] = oldLines[oldIndex] === newLines[newIndex]
+        ? matrix[oldIndex + 1][newIndex + 1] + 1
+        : Math.max(matrix[oldIndex + 1][newIndex], matrix[oldIndex][newIndex + 1]);
+    }
+  }
+
+  const result: DiffLine[] = [];
+  let oldIndex = 0;
+  let newIndex = 0;
+  while (oldIndex < oldLines.length && newIndex < newLines.length) {
+    if (oldLines[oldIndex] === newLines[newIndex]) {
+      result.push({ kind: "context", text: oldLines[oldIndex] });
+      oldIndex += 1;
+      newIndex += 1;
+    } else if (matrix[oldIndex + 1][newIndex] >= matrix[oldIndex][newIndex + 1]) {
+      result.push({ kind: "remove", text: oldLines[oldIndex++] });
+    } else {
+      result.push({ kind: "add", text: newLines[newIndex++] });
+    }
+  }
+  while (oldIndex < oldLines.length) result.push({ kind: "remove", text: oldLines[oldIndex++] });
+  while (newIndex < newLines.length) result.push({ kind: "add", text: newLines[newIndex++] });
+  return result;
 }
 
 function withPreviewReporter(html: string, id: string) {

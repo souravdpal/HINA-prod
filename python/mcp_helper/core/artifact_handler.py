@@ -7,12 +7,14 @@ import csv
 import io
 import json
 import re
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
 
 _INTERNAL_TOOL_MARKUP_RE = re.compile(
-    r"<tool_call\b|</?function=|</?parameter=|\{\s*\"tool_call\"\s*:",
+    r"<tool_call\b|</?function=|</?parameter=|\{\s*\"tool_call\"\s*:|<\|[a-z][a-z0-9_]*\|>",
     re.IGNORECASE,
 )
 _GENERATION_REFUSAL_RE = re.compile(
@@ -25,6 +27,10 @@ _CODE_OR_HTML_HINT_RE = re.compile(
 )
 _UNFINISHED_STUB_RE = re.compile(
     r"(?i)(?:\.\.\.\s*(?:rest|remaining|other)\s+of\s+(?:the\s+)?(?:code|file)|<!--\s*(?:todo|placeholder)\b|\bTODO:\s*(?:implement|add|replace|finish))"
+)
+_SOURCE_NARRATION_RE = re.compile(
+    r"(?im)^\s*(?:i(?:['’](?:ll|m|ve|d)|\s+(?:will|need to|should|can|want to|have to|am going to))|"
+    r"let me|let['’]s|first,?\s+i\b|now\s+i\b|here(?:'s| is the)\b)"
 )
 
 
@@ -131,6 +137,8 @@ def validate_generated_file(filename: str, content: str) -> list[str]:
         return ["The content contains internal tool-call markup; regenerate the file body before saving."]
     if looks_like_generation_refusal(source):
         return ["The content is a refusal or status message, not the requested file body."]
+    if _SOURCE_NARRATION_RE.search(source):
+        return ["The content includes assistant progress narration instead of only the requested source code."]
     if suffix in {".html", ".htm"}:
         return validate_html_artifact(source)
     if suffix == ".py":
@@ -139,6 +147,20 @@ def validate_generated_file(filename: str, content: str) -> list[str]:
         except SyntaxError as error:
             return [f"Python syntax error at line {error.lineno}: {error.msg}."]
         return []
+    if suffix in {".sh", ".bash"}:
+        shell = shutil.which("bash") or shutil.which("sh")
+        if shell:
+            try:
+                parsed = subprocess.run(
+                    [shell, "-n"], input=source, capture_output=True, text=True, timeout=4, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                return [f"Shell syntax could not be checked safely: {type(error).__name__}."]
+            if parsed.returncode:
+                detail = (parsed.stderr or parsed.stdout or "invalid shell syntax").strip().splitlines()
+                return [f"Shell syntax error: {detail[0][:180] if detail else 'invalid shell syntax'}."]
+        elif not source.startswith("#!"):
+            return ["Shell scripts must start with a valid shebang so their interpreter is explicit."]
     if suffix == ".json":
         try:
             json.loads(source)

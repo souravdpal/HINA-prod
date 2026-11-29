@@ -8,6 +8,7 @@ import { ArtifactCard } from "./ArtifactCard";
 import { CodeBlock } from "./CodeBlock";
 import { DataTable } from "./DataTable";
 import { InlineView } from "./InlineView";
+import { MathView } from "./MathView";
 
 /** Streamed text -> detected blocks -> components. What gets detected is controlled by config.markdown. */
 export function RichText({ text, scope, streaming }: { text: string; scope: string; streaming?: boolean }) {
@@ -22,6 +23,7 @@ export function RichText({ text, scope, streaming }: { text: string; scope: stri
         return <H key={i}><InlineView nodes={b.c} /></H>;
       }
       case "hr": return <hr key={i} />;
+      case "math": return <MathView key={i} source={b.v} display />;
       case "quote": return <blockquote key={i}><InlineView nodes={b.c} /></blockquote>;
       case "img":
         // eslint-disable-next-line @next/next/no-img-element

@@ -4,11 +4,11 @@ import { randomUUID } from "node:crypto";
 
 const outputDirectory = path.resolve(process.cwd(), "../python/outputs");
 const MAX_UPLOAD_BYTES = 10_000_000;
-const BLOCKED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif", ".tiff"]);
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const ALLOWED_EXTS = new Set([
   ".pdf", ".md", ".txt", ".csv", ".json", ".py", ".js", ".jsx", ".ts", ".tsx",
   ".html", ".htm", ".css", ".sh", ".bash", ".zsh", ".go", ".rs", ".c", ".cpp",
-  ".h", ".hpp", ".java", ".sql", ".yaml", ".yml", ".xml", ".toml", ".ini",
+  ".h", ".hpp", ".java", ".sql", ".yaml", ".yml", ".xml", ".toml", ".ini", ".png", ".jpg", ".jpeg", ".webp",
   ".docx", ".xlsx", ".pptx", ".zip", ".log",
 ]);
 
@@ -19,9 +19,6 @@ export async function POST(request: Request) {
     return Response.json({ error: "Choose a file to upload." }, { status: 400 });
   }
   const ext = path.extname(file.name).toLowerCase();
-  if (BLOCKED_IMAGE_EXTS.has(ext) || file.type.startsWith("image/")) {
-    return Response.json({ error: "Image uploads are not enabled here." }, { status: 400 });
-  }
   if (!ALLOWED_EXTS.has(ext)) {
     return Response.json({ error: `Unsupported file type: ${ext || "unknown"}` }, { status: 400 });
   }
@@ -33,6 +30,17 @@ export async function POST(request: Request) {
     .normalize("NFKD").replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 72) || "uploaded-file";
   const filename = `${base}-${randomUUID().slice(0, 8)}${ext}`;
   const bytes = Buffer.from(await file.arrayBuffer());
+
+  if (IMAGE_EXTS.has(ext)) {
+    const validImage = ext === ".png"
+      ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+      : ext === ".webp"
+        ? bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP"
+        : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    if (!validImage) return Response.json({ error: "The selected file does not match its image type." }, { status: 400 });
+  } else if (file.type.startsWith("image/")) {
+    return Response.json({ error: "Use PNG, JPEG, or WEBP images." }, { status: 400 });
+  }
 
   if (ext === ".pdf" && bytes.subarray(0, 5).toString("ascii") !== "%PDF-") {
     return Response.json({ error: "The selected file does not look like a valid PDF." }, { status: 400 });

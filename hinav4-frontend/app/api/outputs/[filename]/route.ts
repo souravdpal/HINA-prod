@@ -8,8 +8,8 @@ const contentTypes: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8",
   ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
   ".json": "application/json; charset=utf-8", ".csv": "text/csv; charset=utf-8",
-  ".pdf": "application/pdf", ".zip": "application/zip", ".svg": "image/svg+xml",
-  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+  ".pdf": "application/pdf", ".zip": "application/zip",
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
 };
 
 export async function GET(
@@ -29,10 +29,12 @@ export async function GET(
     }
     const content = await readFile(filePath);
     const extension = filename.slice(filename.lastIndexOf(".")).toLowerCase();
+    const contentType = contentTypes[extension] ?? "application/octet-stream";
+    const inlineImage = new URL(_request.url).searchParams.get("inline") === "1" && contentType.startsWith("image/");
     return new Response(content, {
       headers: {
-        "Content-Type": contentTypes[extension] ?? "application/octet-stream",
-        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Type": contentType,
+        "Content-Disposition": `${inlineImage ? "inline" : "attachment"}; filename="${filename}"`,
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
       },

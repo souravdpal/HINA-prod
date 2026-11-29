@@ -363,6 +363,11 @@ class ModelRegistry:
             max_models = max((len(models) for models in provider_models.values()), default=0)
             for model_index in range(max_models):
                 for provider in PROVIDER_ORDER:
+                    # NVIDIA was already added above in its explicit fallback
+                    # order. Skip it here as well, since provider_models is
+                    # deliberately built only for cross-provider fallbacks.
+                    if provider == "nvidia":
+                        continue
                     models = provider_models[provider]
                     if model_index >= len(models):
                         continue
@@ -579,18 +584,27 @@ def parse_code_files(text: str) -> Optional[dict[str, str]]:
 # --------------------------------------------------------------------------- #
 
 def shape_system_prompt(base_prompt: str, mode: Mode) -> str:
+    answer_rules = (
+        "\n\nPrivate-reasoning rule: reason internally, but never reveal chain-of-thought, scratch work, "
+        "hidden analysis, self-talk, or a step-by-step plan in a user-facing answer. Do not narrate work "
+        "with phrases such as ‘Let me…’ or ‘I’ll…’. Use the app's status and tool trace for concise progress "
+        "updates. When ready, answer the user's actual request directly, lead with the result, and give only "
+        "a brief explanation or evidence that helps the user. Use prior chat context only when the current "
+        "request clearly refers to it; do not bring unrelated memories or past failures into a simple greeting. "
+        "For structured output, follow the required schema while keeping internal reasoning private."
+    )
     addenda = {
         Mode.COMPLEX: (
-            "\n\nMode: COMPLEX. This is a hard reasoning task — think it through "
-            "carefully, check your own logic, and prefer correctness over speed."
+            "\n\nMode: COMPLEX. This is a hard reasoning task. Check your logic internally and prefer "
+            "correctness over speed; return only the useful result, not your private reasoning."
         ),
         Mode.SUMMARIZER: (
             "\n\nMode: SUMMARIZER. Be concise and information-dense. No filler, "
             "no restating the question, no meta-commentary."
         ),
         Mode.CODE: (
-            "\n\nMode: CODE. Return code in a single fenced block. Give a short "
-            "explanation only if it materially helps; otherwise just the code."
+            "\n\nMode: CODE. For a chat answer, return code in one fenced block and give only a short useful explanation. "
+            "When the caller requests raw file contents, follow that format exactly and return only the complete source, without a fence or commentary."
         ),
         Mode.CODE_FILES: build_code_files_instruction(),
         Mode.AGENT: (
@@ -600,14 +614,14 @@ def shape_system_prompt(base_prompt: str, mode: Mode) -> str:
         ),
         Mode.HUMAN: (
             "\n\nMode: HUMAN. Write for a person reading in a chat UI: warm, "
-            "natural, and to the point."
+            "natural, direct, and to the point."
         ),
         Mode.COMMAND: (
             "\n\nMode: COMMAND. You are formatting output for an MCP/tool "
             "pipeline. Be fast, terse, and exact — output only what's asked."
         ),
     }
-    return base_prompt + addenda.get(mode, "")
+    return base_prompt + answer_rules + addenda.get(mode, "")
 
 
 def build_injections_block(

@@ -10,6 +10,16 @@ PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "task_summary": {"type": "string", "maxLength": 240},
+        "scope": {
+            "type": "object",
+            "properties": {
+                "objective": {"type": "string", "maxLength": 240},
+                "in_scope": {"type": "array", "items": {"type": "string", "maxLength": 180}, "maxItems": 6},
+                "constraints": {"type": "array", "items": {"type": "string", "maxLength": 180}, "maxItems": 6},
+                "acceptance_criteria": {"type": "array", "items": {"type": "string", "maxLength": 180}, "maxItems": 6},
+            },
+            "required": ["objective", "in_scope", "constraints", "acceptance_criteria"],
+        },
         "inferred_context": {
             "type": "object",
             "properties": {
@@ -38,7 +48,7 @@ PLAN_SCHEMA: dict[str, Any] = {
             },
         },
     },
-    "required": ["task_summary", "inferred_context", "steps"],
+    "required": ["task_summary", "scope", "inferred_context", "steps"],
 }
 
 
@@ -97,9 +107,23 @@ def validate_agent_plan(
         issues.append(f"Plan was limited to {max_steps} steps.")
     inferred = source.get("inferred_context")
     inferred = inferred if isinstance(inferred, dict) else {}
+    raw_scope = source.get("scope") if isinstance(source.get("scope"), dict) else {}
+    def clean_scope_list(key: str, fallback: list[str]) -> list[str]:
+        value = raw_scope.get(key)
+        if not isinstance(value, list):
+            value = fallback
+        return [str(item).strip()[:180] for item in value[:6] if str(item).strip()]
+
+    scope = {
+        "objective": str(raw_scope.get("objective") or source.get("task_summary") or user_request)[:240],
+        "in_scope": clean_scope_list("in_scope", [str(user_request)[:180]]),
+        "constraints": clean_scope_list("constraints", []),
+        "acceptance_criteria": clean_scope_list("acceptance_criteria", []),
+    }
     fallback_context = context if isinstance(context, dict) else {}
     normalized = {
         "task_summary": str(source.get("task_summary") or user_request)[:240],
+        "scope": scope,
         "inferred_context": {
             "topic": str(inferred.get("topic") or fallback_context.get("topic") or "")[:240],
             "audience_or_owner": str(inferred.get("audience_or_owner") or fallback_context.get("audience_or_owner") or "")[:120],

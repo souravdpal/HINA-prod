@@ -7,7 +7,8 @@ export type Inline =
   | { t: "bold" | "italic" | "mark"; c: Inline[] }
   | { t: "code"; v: string }
   | { t: "link"; href: string; label: string }
-  | { t: "img"; src: string; alt: string };
+  | { t: "img"; src: string; alt: string }
+  | { t: "math"; v: string };
 
 export type Block =
   | { t: "p"; c: Inline[] }
@@ -18,6 +19,7 @@ export type Block =
   | { t: "code"; info: string; lang: string; v: string; open: boolean }
   | { t: "table"; head: Inline[][]; rows: Inline[][][] }
   | { t: "img"; src: string; alt: string }
+  | { t: "math"; v: string }
   | { t: "hr" };
 
 export const safeUrl = (u: string) => /^(https?:|mailto:|data:image\/|\/)/i.test(u);
@@ -27,6 +29,10 @@ interface Rule { re: RegExp; make: (m: RegExpExecArray) => Inline }
 
 function rules(f: Flags): Rule[] {
   const r: Rule[] = [];
+  r.push({
+    re: /\\\((.+?)\\\)|\$(?!\$)([^$\n]+)\$/,
+    make: (m) => ({ t: "math", v: m[1] ?? m[2] }),
+  });
   if (f.images) r.push({ re: /!\[([^\]]*)\]\(([^)\s]+)\)/, make: (m) => safeUrl(m[2]) ? { t: "img", alt: m[1], src: m[2] } : { t: "text", v: m[0] } });
   if (f.links) r.push({ re: /\[([^\]]+)\]\(([^)\s]+)\)/, make: (m) => safeUrl(m[2]) ? { t: "link", label: m[1], href: m[2] } : { t: "text", v: m[0] } });
   if (f.bold) r.push({ re: /\*\*(.+?)\*\*/, make: (m) => ({ t: "bold", c: parseInline(m[1], f) }) });
@@ -73,7 +79,7 @@ export function parseBlocks(src: string, f: Flags): Block[] {
 
   const startsBlock = (i: number) => {
     const l = lines[i];
-    return (f.codeBlocks && FENCE.test(l)) || (f.headings && HEAD.test(l)) || (f.lists && LIST.test(l)) ||
+    return (f.codeBlocks && FENCE.test(l)) || /^\s*\$\$/.test(l) || (f.headings && HEAD.test(l)) || (f.lists && LIST.test(l)) ||
       ((f.quotes || f.callouts) && /^>/.test(l)) || (f.tables && isTableStart(lines, i)) || /^\s*(-{3,}|\*{3,})\s*$/.test(l);
   };
 
@@ -83,6 +89,24 @@ export function parseBlocks(src: string, f: Flags): Block[] {
     if (!line.trim()) { i++; continue; }
 
     let m: RegExpMatchArray | null;
+    if ((m = line.trim().match(/^\$\$(.*)$/))) {
+      const body = [m[1].replace(/\$\$$/, "")];
+      let closed = line.trim().endsWith("$$") && line.trim() !== "$$";
+      i++;
+      while (!closed && i < lines.length) {
+        const closeAt = lines[i].indexOf("$$");
+        if (closeAt >= 0) {
+          body.push(lines[i].slice(0, closeAt));
+          closed = true;
+          i++;
+          break;
+        }
+        body.push(lines[i]);
+        i++;
+      }
+      out.push({ t: "math", v: body.join("\n").trim() });
+      continue;
+    }
     if (f.codeBlocks && (m = line.match(FENCE))) {
       const info = m[1].trim();
       const body: string[] = [];

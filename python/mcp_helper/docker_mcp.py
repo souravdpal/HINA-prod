@@ -31,6 +31,13 @@ UPLOAD_DIR = PYTHON_DIR / "uploads"
 _SAFE_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,100}(?::[A-Za-z0-9._-]{1,40})?$")
 _SAFE_RELPATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,119}$")
+_FATAL_STDERR_RE = re.compile(
+    r"\b(?:no such file or directory|cannot find|cannot open|can't open|cannot stat|cannot access|"
+    r"can't access|command not found|permission denied|operation not permitted|not a directory|"
+    r"is a directory|no space left on device|disk quota exceeded|modulenotfounderror|syntaxerror)\b|"
+    r"traceback \(most recent call last\)|\bfatal:",
+    re.IGNORECASE,
+)
 
 mcp = ServerClass("Docker Sandbox")
 
@@ -58,6 +65,31 @@ def _run_docker(args: list[str], *, timeout: int = 20) -> subprocess.CompletedPr
         timeout=timeout,
         check=False,
     )
+
+
+def _verify_execution(exit_code: int | None, stderr: str, run_error: str) -> dict[str, Any]:
+    """Check execution evidence; a zero exit status cannot override explicit shell errors."""
+    fatal_stderr = _FATAL_STDERR_RE.search(stderr or "")
+    reasons = []
+    if run_error:
+        reasons.append(run_error)
+    if exit_code != 0:
+        reasons.append(f"Command exited with code {exit_code}.")
+    if fatal_stderr:
+        line = next(
+            (line.strip() for line in (stderr or "").splitlines() if _FATAL_STDERR_RE.search(line)),
+            fatal_stderr.group(0),
+        )
+        reasons.append(line[:220])
+    return {
+        "ok": not reasons,
+        "checks": {
+            "exit_code_zero": exit_code == 0,
+            "no_timeout_or_runner_error": not bool(run_error),
+            "no_fatal_stderr": fatal_stderr is None,
+        },
+        "reason": " ".join(dict.fromkeys(reasons))[:300],
+    }
 
 
 _ACTIVE_DISTRO_FILE = Path("/tmp/hina_active_distro.txt")
@@ -181,27 +213,37 @@ def _copy_files_into_container(container_name: str, filename: str = "", files: A
     elif isinstance(files, list):
         extra_host_names = [str(item).strip() for item in files if isinstance(item, str) and item.strip()]
 
+    host_names = list(dict.fromkeys(name for name in ([filename] if filename else []) + extra_host_names if name))
+    missing_files: list[str] = []
     with tempfile.TemporaryDirectory(prefix="hina-stage-") as workdir:
         work_path = Path(workdir)
-        for name in ([filename] if filename else []) + extra_host_names:
+        for name in host_names:
             host_file = _safe_host_file(name)
             if host_file:
                 shutil.copy2(host_file, work_path / host_file.name)
-                copied.append(host_file.name)
+                if host_file.name not in copied:
+                    copied.append(host_file.name)
+            else:
+                missing_files.append(Path(name).name)
         for rel_path, content in extra_files.items():
             normalized = rel_path.strip().lstrip("/")
             if ".." in normalized.split("/") or not _SAFE_RELPATH_RE.fullmatch(normalized):
-                continue
+                raise ValueError(f"Unsafe workspace path: {rel_path[:120]}")
             target = (work_path / normalized).resolve()
             try:
                 target.relative_to(work_path.resolve())
             except ValueError:
-                continue
+                raise ValueError(f"Workspace path escaped its root: {rel_path[:120]}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
             copied.append(normalized)
+        if missing_files:
+            raise FileNotFoundError("Could not stage uploaded file(s) from outputs/uploads: " + ", ".join(missing_files[:8]))
         if copied:
-            _run_docker(["cp", f"{workdir}/.", f"{container_name}:/workspace"], timeout=15)
+            result = _run_docker(["cp", f"{workdir}/.", f"{container_name}:/workspace"], timeout=15)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "Docker could not copy files into /workspace.").strip().splitlines()[0]
+                raise RuntimeError(detail[:240])
     return copied
 
 
@@ -226,7 +268,7 @@ async def docker_stage_files(
     session_id: str = "",
     image: str = "",
 ) -> str:
-    """Stage uploaded or inline code/text files into the persistent session Docker workspace (/workspace)."""
+    """Copy uploaded files from outputs/uploads into the same filename under the persistent /workspace; report missing files or copy failures."""
     ok, container_name, state = await asyncio.to_thread(_ensure_session_container, session_id, image)
     if not ok:
         return json.dumps({"ok": False, "error": state}, ensure_ascii=False)
@@ -236,6 +278,7 @@ async def docker_stage_files(
         "container": container_name,
         "container_state": state,
         "staged_files": copied,
+        "workspace_paths": [f"/workspace/{name}" for name in copied],
         "summary": f"Staged {len(copied)} file(s) in {container_name}:/workspace.",
     }, ensure_ascii=False)
 
@@ -293,11 +336,12 @@ async def docker_session_exec(
         stderr_text = (timeout_exc.stderr or "")[:4_000] if isinstance(timeout_exc.stderr, str) else ""
         run_error = f"Command timed out after {timeout_sec}s."
 
-    exec_ok = exit_code == 0 and not run_error
+    verification = _verify_execution(exit_code, stderr_text, run_error)
+    exec_ok = bool(verification["ok"])
     summary = (
         f"Exit 0 · {(stdout_text.strip().splitlines()[0][:100] if stdout_text.strip() else 'Done')}"
         if exec_ok
-        else (run_error or f"Exit {exit_code}: {(stderr_text or stdout_text).strip().splitlines()[0][:100]}")
+        else (str(verification["reason"]) or f"Exit {exit_code}: {(stderr_text or stdout_text).strip().splitlines()[0][:100]}")
     )
     await bridge.send({
         "tool": {
@@ -305,7 +349,12 @@ async def docker_session_exec(
             "name": "docker_session_exec",
             "state": "ok" if exec_ok else "error",
             "summary": summary[:160],
-            "output": {"exit_code": exit_code, "stdout": stdout_text[:3000], "stderr": stderr_text[:2000]},
+            "output": {
+                "exit_code": exit_code,
+                "stdout": stdout_text[:3000],
+                "stderr": stderr_text[:2000],
+                "verification": verification,
+            },
         }
     })
 
@@ -318,7 +367,8 @@ async def docker_session_exec(
         "exit_code": exit_code,
         "stdout": stdout_text,
         "stderr": stderr_text,
-        "error": run_error or (stderr_text[:400] if not exec_ok else ""),
+        "verification": verification,
+        "error": str(verification["reason"]) if not exec_ok else "",
     }, ensure_ascii=False)
 
 

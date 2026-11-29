@@ -5,6 +5,9 @@ const chatOriginHost = process.env.NEXT_PUBLIC_CHAT_WS_URL
   : undefined;
 
 const nextConfig: NextConfig = {
+  turbopack: {
+    root: process.cwd(),
+  },
   allowedDevOrigins: [
     "192.168.1.104",
     "mowing-resistant-pamphlet.ngrok-free.dev",

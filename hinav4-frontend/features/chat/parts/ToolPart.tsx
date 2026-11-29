@@ -37,6 +37,74 @@ function outputRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function displayValue(value: unknown) {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value === null || value === undefined) return "—";
+  if (Array.isArray(value)) return value.map((item) => typeof item === "string" ? item : JSON.stringify(item)).join(", ");
+  return JSON.stringify(value, null, 2);
+}
+
+function KeyValueDetails({ title, value }: { title: string; value: Record<string, unknown> }) {
+  const entries = Object.entries(value).filter(([, item]) => item !== undefined && item !== null && item !== "");
+  if (!entries.length) return null;
+  return (
+    <section className="tool-detail-section">
+      <span>{title}</span>
+      <dl className="tool-kv-list">
+        {entries.map(([key, item]) => <div key={key} className="tool-kv-row">
+          <dt>{key.replaceAll("_", " ")}</dt>
+          <dd>{displayValue(item)}</dd>
+        </div>)}
+      </dl>
+    </section>
+  );
+}
+
+function DockerDetails({ args, output }: { args?: Record<string, unknown>; output: unknown }) {
+  const data = outputRecord(output);
+  const verification = outputRecord(data?.verification);
+  const checks = outputRecord(verification?.checks);
+  const stdout = typeof data?.stdout === "string" ? data.stdout : "";
+  const stderr = typeof data?.stderr === "string" ? data.stderr : "";
+  const ok = data?.ok === true || verification?.ok === true;
+  const hasCodeOutput = Boolean(stdout.trim() || stderr.trim());
+  const command = typeof args?.command === "string" ? args.command : typeof data?.command === "string" ? data.command : "";
+  const isStage = data && (Array.isArray(data.workspace_paths) || Array.isArray(data.staged_files));
+  const isExport = data && typeof data.download_url === "string";
+  return (
+    <div className="docker-tool-details">
+      {args && Boolean(command || args.container || args.files || args.filename) && (
+        <section className="tool-detail-section">
+          <span>Workspace action</span>
+          {command && <pre className="tool-command">{command}</pre>}
+          <KeyValueDetails title="Details" value={Object.fromEntries(Object.entries(args).filter(([key]) => key !== "command"))} />
+        </section>
+      )}
+      {data && <section className="tool-detail-section">
+        <span>Result</span>
+        <div className="docker-result-badge" data-ok={ok}>
+          <strong>{ok ? "Verified" : "Not verified"}</strong>
+          {typeof data.exit_code === "number" && <small>Exit code {data.exit_code}</small>}
+          {typeof data.error === "string" && <small>{data.error}</small>}
+          {typeof data.summary === "string" && <small>{data.summary}</small>}
+        </div>
+        {isStage && <div className="docker-file-list">
+          {(Array.isArray(data.workspace_paths) ? data.workspace_paths : data.staged_files as unknown[]).map((item, index) => <code key={`${String(item)}-${index}`}>{String(item)}</code>)}
+        </div>}
+        {isExport && <a className="docker-download-link" href={String(data.download_url)}>Download {String(data.filename ?? data.file_name ?? "verified file")}</a>}
+        {checks && <div className="docker-check-list">
+          {Object.entries(checks).map(([key, value]) => <span key={key} data-ok={value === true}>{value === true ? "✓" : value === false ? "×" : "•"} {key.replaceAll("_", " ")}</span>)}
+        </div>}
+        {stdout.trim() && <div className="tool-output-block"><b>Output</b><pre>{stdout.slice(0, 5000)}{stdout.length > 5000 ? "\n… output shortened" : ""}</pre></div>}
+        {stderr.trim() && <div className="tool-output-block" data-error="true"><b>Error output</b><pre>{stderr.slice(-3000)}{stderr.length > 3000 ? "\n… earlier output omitted" : ""}</pre></div>}
+        {!hasCodeOutput && !isStage && !isExport && !checks && <KeyValueDetails title="Details" value={Object.fromEntries(Object.entries(data).filter(([key]) => !["ok", "exit_code", "error", "summary"].includes(key)))} />}
+      </section>}
+      {!data && output !== undefined && <section className="tool-detail-section"><span>Result</span><pre>{pretty(output)}</pre></section>}
+    </div>
+  );
+}
+
 function isMusicQueue(value: unknown) {
   return outputRecord(value)?.hina_music_queue === true;
 }
@@ -154,18 +222,14 @@ export function ToolPart({ part }: PartProps<"tool">) {
         <div className="tool-details">
           <span className="tool-details-label">Execution details</span>
           <div className="tool-detail-content">
-            {config.toolCalls.showArgs && part.args && (
-              <section className="tool-detail-section">
-                <span>Arguments</span>
-                <pre>{pretty(part.args)}</pre>
-              </section>
-            )}
-            {part.output !== undefined && (
-              <section className="tool-detail-section">
-                <span>Tool response</span>
-                <pre>{pretty(part.output)}</pre>
-              </section>
-            )}
+            {part.name.startsWith("docker_")
+              ? <DockerDetails args={config.toolCalls.showArgs ? part.args : undefined} output={part.output} />
+              : <>
+                {config.toolCalls.showArgs && part.args && <KeyValueDetails title="Arguments" value={part.args} />}
+                {part.output !== undefined && (outputRecord(part.output)
+                  ? <KeyValueDetails title="Result" value={outputRecord(part.output)!} />
+                  : <section className="tool-detail-section"><span>Result</span><pre>{pretty(part.output)}</pre></section>)}
+              </>}
           </div>
         </div>
       )}

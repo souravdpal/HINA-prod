@@ -3,15 +3,28 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ArtifactKind } from "./protocol";
 import { useModelConfig } from "./config-context";
 
-export interface CanvasDoc { id: string; title: string; kind: ArtifactKind; language?: string; content: string }
-interface Ctx { doc: CanvasDoc | null; open: (d: CanvasDoc) => void; close: () => void }
+export interface CanvasDoc { id: string; title: string; kind: ArtifactKind; language?: string; content: string; previousContent?: string }
+interface Ctx { doc: CanvasDoc | null; documents: CanvasDoc[]; open: (d: CanvasDoc) => void; select: (id: string) => void; close: () => void }
 const C = createContext<Ctx | null>(null);
 
 export function CanvasProvider({ children }: { children: ReactNode }) {
-  const [doc, setDoc] = useState<CanvasDoc | null>(null);
-  const open = useCallback((d: CanvasDoc) => setDoc(d), []);
-  const close = useCallback(() => setDoc(null), []);
-  const value = useMemo(() => ({ doc, open, close }), [doc, open, close]);
+  const [documents, setDocuments] = useState<CanvasDoc[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const doc = documents.find((item) => item.id === activeId) ?? null;
+  const open = useCallback((d: CanvasDoc) => {
+    setDocuments((current) => {
+      const existing = current.find((item) => item.id === d.id);
+      const nextDoc = existing
+        ? { ...d, previousContent: existing.content === d.content ? existing.previousContent : existing.previousContent ?? existing.content }
+        : d;
+      const next = existing ? current.map((item) => item.id === d.id ? nextDoc : item) : [nextDoc, ...current];
+      return next.slice(0, 12);
+    });
+    setActiveId(d.id);
+  }, []);
+  const select = useCallback((id: string) => setActiveId(id), []);
+  const close = useCallback(() => setActiveId(null), []);
+  const value = useMemo(() => ({ doc, documents, open, select, close }), [doc, documents, open, select, close]);
   return <C.Provider value={value}>{children}</C.Provider>;
 }
 

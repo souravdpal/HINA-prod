@@ -2,6 +2,7 @@
 import { Fragment } from "react";
 import type { Inline } from "../lib/markdown";
 import { LinkChip } from "./LinkChip";
+import { MathView } from "./MathView";
 
 export function InlineView({ nodes }: { nodes: Inline[] }) {
   return (
@@ -13,6 +14,7 @@ export function InlineView({ nodes }: { nodes: Inline[] }) {
           case "italic": return <em key={i}><InlineView nodes={n.c} /></em>;
           case "mark": return <mark key={i}><InlineView nodes={n.c} /></mark>;
           case "code": return <code key={i} className="inline-code">{n.v}</code>;
+          case "math": return <MathView key={i} source={n.v} />;
           case "link": return <LinkChip key={i} href={n.href} />;
           case "img":
             return (

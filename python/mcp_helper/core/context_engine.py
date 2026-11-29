@@ -22,9 +22,15 @@ _WEB_FOLLOWUP_RE = re.compile(
 _TASK_CONTINUATION_RE = re.compile(
     r"^\s*(?:please\s+)?(?:use\s+(?:the\s+)?(?:html|live|preview|canvas)(?:\s+(?:live|preview|now))?|"
     r"make\s+(?:it|that|this)\s+(?:live|interactive)|use\s+(?:it|that|this)\s+live|"
-    r"fix\s+(?:it|that|this)|try\s+again|do\s+(?:it|that)|finish\s+(?:it|that)|"
+    r"fix\s+(?:it|that|this)|try\s+again|r?etry(?:\s+(?:it|that|this|properly|again))?|redo(?:\s+(?:it|that|this))?|"
+    r"run\s+(?:it|that|this)\s+again|do\s+(?:it|that)|finish\s+(?:it|that)|"
     r"continue\s+(?:it|that|this)|complete\s+(?:it|that|this)|"
     r"yes(?:,?\s*(?:please|do\s+it|go\s+ahead|summarize|read\s+it))?|go\s+ahead|do\s+it)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+_WORKSPACE_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:yes[,\s]+)?(?:please\s+)?(?:test|debug|patch|fix|run|execute|check|verify|inspect|read|open|list|show|explain|review)\b"
+    r".{0,120}\b(?:that|this|the)\s+(?:file|script|code|workspace|workplace|output|error|command)\b.*$",
     re.IGNORECASE,
 )
 _FILE_FOLLOWUP_RE = re.compile(
@@ -48,11 +54,19 @@ def is_contextual_followup(text: str) -> bool:
         or _WEB_FOLLOWUP_RE.fullmatch(text or "")
         or _TASK_CONTINUATION_RE.fullmatch(text or "")
         or _FILE_FOLLOWUP_RE.fullmatch(text or "")
+        or _WORKSPACE_FOLLOWUP_RE.fullmatch(text or "")
     )
 
 
 def is_web_search_followup(text: str) -> bool:
     return bool(_WEB_FOLLOWUP_RE.fullmatch(text or ""))
+
+
+def is_retry_followup(text: str) -> bool:
+    return bool(
+        _TASK_CONTINUATION_RE.fullmatch(text or "")
+        and re.search(r"\b(?:r?etry|redo|again)\b", text or "", re.I)
+    )
 
 
 def _topic_from_turn(user_text: str) -> str:
@@ -91,9 +105,17 @@ def resolve_contextual_followup(text: str, recent: list[dict[str, Any]]) -> dict
     root_request = str(root.get("user_text") or "").strip()
     topic = _topic_from_turn(root_request)
     answer = str(latest.get("assistant_text") or "").strip()
-    referenced_files = list(dict.fromkeys(
-        _FILENAME_RE.findall(f"{root_request}\n{answer}")
-    ))[:6]
+    is_retry = is_retry_followup(text)
+    is_workspace_followup = bool(_WORKSPACE_FOLLOWUP_RE.fullmatch(text or ""))
+    source_text = f"{root_request}\n{answer}"
+    if is_retry or is_workspace_followup:
+        # A prior assistant may have listed a file in the immediately preceding
+        # workspace turn, while the latest reply only says that a retry is needed.
+        source_text = "\n".join(
+            f"{item.get('user_text', '')}\n{item.get('assistant_text', '')}"
+            for item in reversed(recent[-5:]) if isinstance(item, dict)
+        )
+    referenced_files = list(dict.fromkeys(_FILENAME_RE.findall(source_text)))[:6]
     fmt_match = _FILE_FORMAT_RE.search(text)
     target_format = (fmt_match.group(1).lower() if fmt_match else "").replace("document", "pdf")
     if not topic and not answer:
@@ -115,15 +137,26 @@ def resolve_contextual_followup(text: str, recent: list[dict[str, Any]]) -> dict
             f"Search the web for current, reliable information about {topic_label}. "
             "Use the topic from the previous substantive user request; do not search for the words 'search online'."
         )
+    elif is_retry:
+        instruction = (
+            f"Retry the previous task about {topic_label}. The user explicitly asked to try again: {text.strip()}.{files_note} "
+            "Continue from the persistent Docker workspace. First inspect the actual files and the last failed command; then repair only the failed part and rerun the relevant check. "
+            "Treat previous assistant claims as unverified. Do not search memories or use read_any_file for workspace files."
+        )
+    elif is_workspace_followup:
+        instruction = (
+            f"Continue the user's workspace task for {topic_label}: {text.strip()}.{files_note} "
+            "Use docker_session_exec to list the current workspace, confirm the target file, and perform the requested test or patch. Do not search memories or use read_any_file for workspace files."
+        )
     elif _FILE_FOLLOWUP_RE.fullmatch(text or ""):
         instruction = (
             f"Fulfill the user's request about the file or topic from the previous turn ({topic_label}): {text.strip()}.{files_note} "
-            "Use file-tools (read_any_file or read_pdf) directly on any referenced file before answering—do NOT ask the user to re-upload or tell you to read it, and do NOT run web_search for a local file."
+            "Inspect the actual workspace with docker_session_exec when the referenced file is there; use a document reader only for the original uploaded binary document. Do not ask the user to re-upload a file or search the web for it."
         )
     elif _TASK_CONTINUATION_RE.fullmatch(text or ""):
         instruction = (
             f"Continue the user's previous task about {topic_label} and fulfill this follow-up: {text.strip()}.{files_note} "
-            "If a file was referenced or staged, read it directly with read_any_file / read_pdf before answering."
+            "If a file was referenced or staged, inspect it through the actual workspace tools before answering. Treat the earlier answer as unverified."
         )
     else:
         instruction = f"Fulfill the user's follow-up: {text.strip()} Use the recent conversation topic: {topic_label}.{files_note}"

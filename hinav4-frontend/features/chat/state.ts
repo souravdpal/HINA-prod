@@ -15,6 +15,8 @@ export interface Message {
   id: string;
   role: "user" | "assistant";
   parts: Part[];
+  attachments?: string[];
+  requestText?: string;
   done: boolean;
   interrupted?: boolean;
 }
@@ -61,7 +63,7 @@ export interface ChatState {
 }
 
 export type Action =
-  | { type: "send"; id: string; text: string }
+  | { type: "send"; id: string; text: string; requestText?: string; attachments?: string[] }
   | { type: "event"; event: ServerEvent; doneKey: string }
   | { type: "music_control_pending" }
   | { type: "music_control_timeout" }
@@ -220,7 +222,7 @@ export function reducer(state: ChatState, a: Action): ChatState {
         ...state, cancelled: false, phase: "streaming",
         messages: [
           ...state.messages,
-          { id: a.id, role: "user", parts: [{ kind: "text", id: a.id, blockId: "u", text: a.text }], done: true },
+          { id: a.id, role: "user", parts: [{ kind: "text", id: a.id, blockId: "u", text: a.text }], requestText: a.requestText, attachments: a.attachments, done: true },
           { id: a.id + "-a", role: "assistant", parts: [], done: false },
         ],
       };

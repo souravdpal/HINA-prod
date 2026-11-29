@@ -15,12 +15,24 @@ _XML_TOOL_CALL_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _TOOL_CALL_JSON_RE = re.compile(r'\{\s*"tool_call"\s*:\s*\{.*?\}\s*\}', re.DOTALL)
-_TOOL_MARKUP_RE = re.compile(r"<tool_call\b|\btool_calls?\s*['\"]?\s*:", re.IGNORECASE)
+_TOOL_MARKUP_RE = re.compile(r"<tool_call\b|\btool_calls?\s*['\"]?\s*:|<\|[a-z][a-z0-9_]*\|>", re.IGNORECASE)
+_REASONING_BLOCK_RE = re.compile(r"<(think|thinking|analysis|reasoning|scratchpad)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_REASONING_RE = re.compile(r"<(?:think|thinking|analysis|reasoning|scratchpad)\b[^>]*>", re.IGNORECASE)
+_FINAL_ANSWER_BLOCK_RE = re.compile(r"<(final|answer)\b[^>]*>(.*?)</\1\s*>", re.IGNORECASE | re.DOTALL)
+_REASONING_LABEL_RE = re.compile(r"^\s*(?:analysis|reasoning|thinking|scratchpad)\s*:", re.IGNORECASE)
+_FINAL_LABEL_RE = re.compile(r"^\s*(?:final(?:\s+answer)?|answer)\s*:\s*", re.IGNORECASE | re.MULTILINE)
 _ACTION_ANNOUNCEMENT_RE = re.compile(
-    r"^\s*(?:(?:sure|okay|alright)[,!\s]+)?"
-    r"(?:(?:i['’]ll|i will|let me|i am going to|i['’]m going to)\s+(?:now\s+)?"
-    r"(?:search(?: for)?|look up|find|check|browse|fetch|run|execute|open|download|generate|create|build|start|query|retrieve|pull)\b"
-    r"|(?:searching(?: for)?|looking up|checking|browsing|fetching|running|starting)\b)",
+    r"^\s*(?:(?:first|then|now|sure|okay|alright)[,!\s]+)?"
+    r"(?:(?:(?:i['’]ll|i will|let me|i am going to|i['’]m going to|let['’]s)\s+(?:now\s+)?"
+    r"(?:try(?:\s+to)?\s+)?(?:search(?: for)?|look up|looking into|find|check|browse|fetch|run|execute|open|download|generate|create|build|start|stage|inspect|read|list|extract|verify|test|install|query|retrieve|pull|think(?: it through)?|reason|plan|consider)\b)"
+    r"|(?:searching(?: for)?|looking up|looking into|checking|browsing|fetching|running|starting|thinking(?: through)?|planning)\b)",
+    re.IGNORECASE,
+)
+_DOCKER_FATAL_STDERR_RE = re.compile(
+    r"\b(?:no such file or directory|cannot find|cannot open|can't open|cannot stat|cannot access|"
+    r"can't access|command not found|permission denied|operation not permitted|not a directory|"
+    r"is a directory|no space left on device|disk quota exceeded|modulenotfounderror|syntaxerror)\b|"
+    r"traceback \(most recent call last\)|\bfatal:",
     re.IGNORECASE,
 )
 
@@ -232,6 +244,21 @@ def _parse_tool_payload(raw_output: Any) -> Any:
         return raw_output
 
 
+def _strip_private_reasoning(raw_answer: str) -> str:
+    without_reasoning = _REASONING_BLOCK_RE.sub("", raw_answer)
+    if _UNCLOSED_REASONING_RE.search(without_reasoning):
+        return ""
+    final_block = _FINAL_ANSWER_BLOCK_RE.search(without_reasoning)
+    if final_block:
+        without_reasoning = final_block.group(2)
+    elif _REASONING_LABEL_RE.search(without_reasoning):
+        final_label = _FINAL_LABEL_RE.search(without_reasoning)
+        if not final_label:
+            return ""
+        without_reasoning = without_reasoning[final_label.end():]
+    return _clean_markdown_text(without_reasoning)
+
+
 def _clean_model_answer(raw_answer: Any) -> str:
     if not isinstance(raw_answer, str) or _contains_unparsed_tool_markup(raw_answer):
         return ""
@@ -250,6 +277,9 @@ def _clean_model_answer(raw_answer: Any) -> str:
                 return ""
         else:
             return ""
+    answer = _strip_private_reasoning(answer)
+    if _is_unfulfilled_action_announcement(answer):
+        return ""
     if _contains_unparsed_tool_markup(answer):
         return ""
     return answer.strip()
@@ -269,11 +299,70 @@ def _compact_tool_observation(
     purpose: str,
     *,
     ok: bool = True,
+    user_request: str = "",
 ) -> Dict[str, Any]:
     """Reduce a tool response to bounded evidence for planning and synthesis."""
     parsed = _parse_tool_payload(raw_output)
     observation: Dict[str, Any] = {"tool": tool_name, "purpose": purpose, "ok": bool(ok)}
+    if tool_name in {"search_saved_memories", "search_past_chats"} and isinstance(parsed, list):
+        matches = []
+        for row in parsed[:5]:
+            if not isinstance(row, dict):
+                continue
+            match = {"score": row.get("score")} if isinstance(row.get("score"), (int, float)) else {}
+            if tool_name == "search_saved_memories":
+                match["fact"] = str(row.get("content") or "")[:600]
+            else:
+                user_statement = str(row.get("user_text") or "")
+                match["user_statement"] = user_statement[:500]
+                match["direct_user_statement"] = bool(
+                    user_statement.strip()
+                    and not user_statement.rstrip().endswith("?")
+                    and not re.match(r"\s*(?:what|when|where|who|which|why|how|did|do|does|can|could|would)\b", user_statement, re.I)
+                )
+                match["assistant_reply"] = str(row.get("assistant_text") or "")[:700]
+                if re.search(r"\b(?:when did (?:i|we)|what date|which date|what day did|on what date)\b", user_request, re.I):
+                    match["date"] = str(row.get("date") or "")[:32]
+            if any(value for key, value in match.items() if key != "score"):
+                matches.append(match)
+        observation["matches"] = matches
+        observation["summary"] = f"Found {len(matches)} relevant {('saved fact' if tool_name == 'search_saved_memories' else 'past conversation')}{'' if len(matches) == 1 else 's'}." if matches else "No relevant matches."
+        return observation
     if isinstance(parsed, dict):
+        if tool_name in {"docker_session_exec", "docker_run_test"}:
+            exit_code = parsed.get("exit_code")
+            stdout = parsed.get("stdout") if isinstance(parsed.get("stdout"), str) else ""
+            stderr = parsed.get("stderr") if isinstance(parsed.get("stderr"), str) else ""
+            command = parsed.get("command") if isinstance(parsed.get("command"), str) else ""
+            fatal_stderr = _DOCKER_FATAL_STDERR_RE.search(stderr)
+            explicit_error = str(parsed.get("error") or "").strip()
+            self_test_required = "--self-test" in command
+            self_test_passed = not self_test_required or "SELF_TEST_OK" in stdout
+            execution_ok = exit_code == 0 and not fatal_stderr and not explicit_error and parsed.get("ok") is not False and self_test_passed
+            checks = {
+                "exit_code_zero": exit_code == 0,
+                "no_fatal_stderr": fatal_stderr is None,
+                "tool_reported_success": parsed.get("ok") is not False,
+                **({"self_test_marker": self_test_passed} if self_test_required else {}),
+            }
+            observation["output"] = {
+                "exit_code": exit_code,
+                "command": command[:500],
+                "stdout": stdout[:1200],
+                "stderr": stderr[-800:],
+                "verification": checks,
+            }
+            observation["ok"] = bool(ok and execution_ok)
+            if not observation["ok"]:
+                fatal_line = next(
+                    (line.strip() for line in stderr.splitlines() if _DOCKER_FATAL_STDERR_RE.search(line)),
+                    "",
+                )
+                reason = "The self-test did not report SELF_TEST_OK." if self_test_required and not self_test_passed else ""
+                observation["error"] = (explicit_error or fatal_line or reason or f"Command exited with code {exit_code}.")[:280]
+            else:
+                first_line = next((line.strip() for line in stdout.splitlines() if line.strip()), "")
+                observation["summary"] = str(parsed.get("summary") or first_line or "Command completed with no output.")[:1200]
         search_query = parsed.get("query")
         if tool_name == "web_search" and isinstance(search_query, str) and search_query.strip():
             observation["query"] = search_query.strip()[:500]

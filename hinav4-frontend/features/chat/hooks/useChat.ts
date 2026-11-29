@@ -57,7 +57,8 @@ export function useChat(config: ModelConfig) {
     if (s.phase !== "idle" || s.connection !== "open" || s.agentCount === 0 || !sock.current) return false;
     const id = uid();
     if (!sock.current.send({ type: "user_message", id, text, sessionId, thinking, attachments } as Parameters<ChatSocket["send"]>[0])) return false;
-    dispatch({ type: "send", id, text });
+    const visibleText = text.replace(/^@(web-research|image-search)\s+/i, "");
+    dispatch({ type: "send", id, text: visibleText, requestText: text === visibleText ? undefined : text, attachments });
     return true;
   }, []);
 

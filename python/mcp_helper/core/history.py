@@ -12,6 +12,14 @@ from typing import Any
 
 HISTORY_DB = Path(__file__).resolve().parents[1] / "data" / "conversation_history.sqlite3"
 _TOKEN_RE = re.compile(r"[\w'-]{2,}", re.UNICODE)
+_TERM_ALIASES = {
+    "fav": "favorite", "favs": "favorite", "favourite": "favorite",
+    "favourites": "favorite", "birthdate": "birthday", "bday": "birthday",
+}
+_TERM_SEARCH_FORMS = {
+    "favorite": ("favorite", "favourite", "fav", "favs", "favourites"),
+    "birthday": ("birthday", "birthdate", "bday"),
+}
 _MEMORY_STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did", "do",
     "does", "for", "from", "had", "has", "have", "he", "her", "him", "his", "how",
@@ -72,13 +80,24 @@ def _connect() -> sqlite3.Connection:
 
 
 def _terms(query: str) -> list[str]:
-    return list(dict.fromkeys(token.casefold() for token in _TOKEN_RE.findall(query)))[:16]
+    return list(dict.fromkeys(
+        _TERM_ALIASES.get(token.casefold(), token.casefold())
+        for token in _TOKEN_RE.findall(query)
+    ))[:16]
 
 
 def _search_terms(query: str) -> list[str]:
     all_terms = _terms(query)
     filtered = [term for term in all_terms if term not in _MEMORY_STOPWORDS]
     return filtered or all_terms
+
+
+def _fts_query(terms: list[str]) -> str:
+    """Expand common aliases so older, unnormalized chat rows remain searchable by FTS."""
+    forms: list[str] = []
+    for term in terms:
+        forms.extend(_TERM_SEARCH_FORMS.get(term, (term,)))
+    return " OR ".join('"' + term.replace('"', '""') + '"' for term in dict.fromkeys(forms))
 
 
 def _with_date(row: dict[str, Any]) -> dict[str, Any]:
@@ -102,12 +121,12 @@ def recent_turns(limit: int = 2, session_id: str | None = None) -> list[dict[str
     with _connect() as db:
         if session_id:
             rows = db.execute(
-                "SELECT id,user_text,assistant_text,created_at FROM turns WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                "SELECT id,user_text,assistant_text,created_at FROM turns WHERE session_id=? AND assistant_text<>'' ORDER BY id DESC LIMIT ?",
                 (session_id[:80], max(1, min(8, limit))),
             ).fetchall()
         else:
             rows = db.execute(
-                "SELECT id,user_text,assistant_text,created_at FROM turns ORDER BY id DESC LIMIT ?",
+                "SELECT id,user_text,assistant_text,created_at FROM turns WHERE assistant_text<>'' ORDER BY id DESC LIMIT ?",
                 (max(1, min(8, limit)),),
             ).fetchall()
     return [_with_date(dict(row)) for row in reversed(rows)]
@@ -120,12 +139,12 @@ def search_history(query: str, limit: int = 5, session_id: str | None = None) ->
     limit = max(1, min(10, limit))
     candidates: dict[int, dict[str, Any]] = {}
     with _connect() as db:
-        match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+        match_query = _fts_query(terms)
         try:
             sql = (
                 "SELECT t.id,t.user_text,t.assistant_text,t.created_at,bm25(turns_fts) AS rank "
                 "FROM turns_fts JOIN turns t ON t.id=turns_fts.rowid "
-                "WHERE turns_fts MATCH ?"
+                "WHERE turns_fts MATCH ? AND t.assistant_text<>''"
             )
             params: tuple[Any, ...] = (match_query,)
             if session_id:
@@ -140,12 +159,12 @@ def search_history(query: str, limit: int = 5, session_id: str | None = None) ->
         # A bounded recent scan supplies fuzzy matches for misspellings and date phrases.
         if session_id:
             rows = db.execute(
-                "SELECT id,user_text,assistant_text,created_at FROM turns WHERE session_id=? ORDER BY id DESC LIMIT 500",
+                "SELECT id,user_text,assistant_text,created_at FROM turns WHERE session_id=? AND assistant_text<>'' ORDER BY id DESC LIMIT 500",
                 (session_id[:80],),
             ).fetchall()
         else:
             rows = db.execute(
-                "SELECT id,user_text,assistant_text,created_at FROM turns ORDER BY id DESC LIMIT 500"
+                "SELECT id,user_text,assistant_text,created_at FROM turns WHERE assistant_text<>'' ORDER BY id DESC LIMIT 500"
             ).fetchall()
         for row in rows:
             candidates.setdefault(int(row["id"]), dict(row))
@@ -179,11 +198,11 @@ def save_memory(content: str, tags: str = "") -> int:
 def search_memories(query: str, limit: int = 5) -> list[dict[str, Any]]:
     terms = _search_terms(query)
     if not terms:
-        return recent_memories(limit)
+        return []
     limit = max(1, min(10, limit))
     candidates: dict[int, dict[str, Any]] = {}
     with _connect() as db:
-        match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+        match_query = _fts_query(terms)
         try:
             rows = db.execute(
                 "SELECT m.id,m.content,m.tags,m.created_at,bm25(memories_fts) AS rank "
@@ -224,24 +243,29 @@ def recent_memories(limit: int = 5) -> list[dict[str, Any]]:
     return [_with_date(dict(row)) for row in rows]
 
 
-def format_context(query: str, session_id: str | None = None) -> str:
-    recent = recent_turns(2, session_id=session_id)
+def format_context(
+    query: str,
+    session_id: str | None = None,
+    *,
+    include_recent: bool = False,
+    include_memories: bool = False,
+    include_relevant_history: bool = False,
+) -> str:
+    """Build only the context the current request needs; never inject unrelated recent memories."""
+    recent = recent_turns(2, session_id=session_id) if include_recent else []
     meaningful = _search_terms(query)
-    # Search across ALL sessions so new chats recall prior-session facts.
-    relevant = search_history(" ".join(meaningful), 3, session_id=None) if meaningful else []
+    relevant = search_history(" ".join(meaningful), 5, session_id=None) if meaningful and include_relevant_history else []
     recent_ids = {int(row["id"]) for row in recent}
-    relevant = [row for row in relevant if int(row["id"]) not in recent_ids and row["score"] >= 0.22]
+    relevant = [row for row in relevant if int(row["id"]) not in recent_ids and row["score"] >= 0.28]
 
-    matched_memories = search_memories(" ".join(meaningful), 4) if meaningful else []
-    if not matched_memories:
-        matched_memories = recent_memories(4)
+    matched_memories = search_memories(" ".join(meaningful), 5) if meaningful and include_memories else []
+    matched_memories = [row for row in matched_memories if row.get("score", 0) >= 0.28]
 
     chunks = []
     if matched_memories:
-        lines = ["Saved user memories (cross-session):"]
+        lines = ["Relevant saved facts for answering the current request (private context; do not mention retrieval or metadata):"]
         for row in matched_memories[:4]:
-            tag_str = f" [{row['tags']}]" if row.get("tags") else ""
-            lines.append(f"- ({row['date']}){tag_str} {row['content'][:260]}")
+            lines.append(f"- {row['content'][:420]}")
         chunks.append("\n".join(lines))
     if recent:
         lines = ["Recent conversations (newest two):"]
@@ -249,8 +273,8 @@ def format_context(query: str, session_id: str | None = None) -> str:
             lines.append(f"Date: {row['date']}\nUser: {row['user_text'][:260]}\nHina: {row['assistant_text'][:300]}")
         chunks.append("\n".join(lines))
     if relevant:
-        lines = ["Relevant older conversations (cross-session):"]
-        for row in relevant[:2]:
-            lines.append(f"Date: {row['date']}\nUser: {row['user_text'][:240]}\nHina: {row['assistant_text'][:260]}")
+        lines = ["Relevant earlier conversation evidence (use only to resolve the current request; do not narrate the search):"]
+        for row in relevant[:3]:
+            lines.append(f"User: {row['user_text'][:360]}\nHina: {row['assistant_text'][:420]}")
         chunks.append("\n".join(lines))
-    return "\n\n".join(chunks)[:2_200]
+    return "\n\n".join(chunks)[:3_200]

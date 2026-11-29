@@ -12,6 +12,7 @@ export interface SavedChat {
   title: string;
   updatedAt: number;
   messages: Message[];
+  customTitle?: boolean;
 }
 
 function isMessage(value: unknown): value is Message {
@@ -37,6 +38,7 @@ function readHistory(): SavedChat[] {
         title: typeof item.title === "string" ? item.title.slice(0, 80) : "Conversation",
         updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : 0,
         messages,
+        customTitle: item.customTitle === true,
       }];
     }).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_CHATS);
   } catch {
@@ -82,7 +84,13 @@ export function useChatHistory(
     if (!hydrated.current || messages.length === 0) return;
     const timer = window.setTimeout(() => {
       const next: SavedChat[] = [
-        { id: activeId, title: titleFor(messages), updatedAt: Date.now(), messages },
+        {
+          id: activeId,
+          title: itemsRef.current.find((item) => item.id === activeId && item.customTitle)?.title ?? titleFor(messages),
+          updatedAt: Date.now(),
+          messages,
+          customTitle: itemsRef.current.find((item) => item.id === activeId)?.customTitle,
+        },
         ...itemsRef.current.filter((item) => item.id !== activeId),
       ].slice(0, MAX_CHATS);
       let encoded = JSON.stringify(next);
@@ -110,5 +118,21 @@ export function useChatHistory(
     restore(item.messages);
   }, [restore]);
 
-  return { items, activeId, startNew, open };
+  const rename = useCallback((id: string, title: string) => {
+    const trimmed = title.trim().slice(0, 80);
+    if (!trimmed) return;
+    const next = itemsRef.current.map((item) => item.id === id ? { ...item, title: trimmed, customTitle: true } : item);
+    itemsRef.current = next;
+    setItems(next);
+    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch { /* Keep the in-memory title. */ }
+  }, []);
+
+  const remove = useCallback((id: string) => {
+    const next = itemsRef.current.filter((item) => item.id !== id);
+    itemsRef.current = next;
+    setItems(next);
+    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch { /* Keep the in-memory history. */ }
+  }, []);
+
+  return { items, activeId, startNew, open, rename, remove };
 }

@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Compass, Image as ImageIcon, Sparkles } from "lucide-react";
+import { ArrowUpRight, Code2, Compass, FileText, Image as ImageIcon, Sparkles } from "lucide-react";
 import type { Message, MusicPlayback } from "../state";
 import { type ImageSize } from "../parts/ImageGallery";
 import { MusicPlaybackContext } from "../music-context";
@@ -10,14 +10,21 @@ export function MessageList({
   messages,
   musicPlayback,
   onSuggestion,
+  onCopy,
+  onRegenerate,
+  onBranch,
 }: {
   messages: Message[];
   musicPlayback: MusicPlayback | null;
   onSuggestion: (prompt: string) => void;
+  onCopy: (text: string) => void;
+  onRegenerate: (index: number, prompt: string, attachments?: string[]) => void;
+  onBranch: (index: number) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const [imageSize, setImageSize] = useState<ImageSize>("small");
+  const lastAssistantIndex = messages.reduce((last, message, index) => message.role === "assistant" ? index : last, -1);
 
   useEffect(() => {
     const el = box.current;
@@ -34,26 +41,56 @@ export function MessageList({
           {messages.length === 0 && (
             <div className="empty">
               <span className="welcome-symbol"><Sparkles size={22} aria-hidden /></span>
-              <span className="empty-kicker">A LITTLE ROOM TO THINK</span>
+              <span className="empty-kicker">YOUR AI WORKSPACE</span>
               <h2>What would you like to work on?</h2>
-              <p>Ask a question, explore a new idea, or hand Hina a task to get started.</p>
+              <p>Bring a question, a project, or a file. Hina can help you move from first idea to finished work.</p>
               <div className="welcome-prompts" aria-label="Try a prompt">
-                <button type="button" onClick={() => onSuggestion("Find the latest developments in artificial intelligence")}>
-                  <span className="welcome-prompt-icon"><Compass size={17} aria-hidden /></span>
-                  <span><strong>Catch me up</strong><small>Find the latest on a topic</small></span>
+                <button type="button" onClick={() => onSuggestion("Analyze this dataset: identify its structure, key trends, outliers, and three useful next steps.")}>
+                  <span className="welcome-prompt-icon"><FileText size={17} aria-hidden /></span>
+                  <span><strong>Analyze a dataset</strong><small>Find patterns and useful next steps</small></span>
                   <ArrowUpRight size={15} aria-hidden />
                 </button>
-                <button type="button" onClick={() => onSuggestion("Show me photos of the northern lights")}>
+                <button type="button" onClick={() => onSuggestion("Scaffold a production-ready React app for a task tracker. Include the file structure, key components, accessible interactions, and setup instructions.")}>
+                  <span className="welcome-prompt-icon"><Code2 size={17} aria-hidden /></span>
+                  <span><strong>Scaffold a React app</strong><small>Turn an idea into a working project</small></span>
+                  <ArrowUpRight size={15} aria-hidden />
+                </button>
+                <button type="button" onClick={() => onSuggestion("Draft an architecture spec for a scalable event-driven notification service, including tradeoffs, data flow, and failure handling.")}>
+                  <span className="welcome-prompt-icon"><Compass size={17} aria-hidden /></span>
+                  <span><strong>Draft an architecture spec</strong><small>Make a complex system easier to reason about</small></span>
+                  <ArrowUpRight size={15} aria-hidden />
+                </button>
+                <button type="button" onClick={() => onSuggestion("Create a visual concept for a calm, minimal dashboard for a personal finance app. Describe the layout, color palette, and visual details.")}>
                   <span className="welcome-prompt-icon"><ImageIcon size={17} aria-hidden /></span>
-                  <span><strong>Explore images</strong><small>Search for photos and ideas</small></span>
+                  <span><strong>Generate a visual concept</strong><small>Explore a direction for your next design</small></span>
                   <ArrowUpRight size={15} aria-hidden />
                 </button>
               </div>
             </div>
           )}
-          {messages.map((m) => (
-            <MessageView key={m.id} msg={m} imageSize={imageSize} onImageSizeChange={setImageSize} />
-          ))}
+          {messages.map((m, index) => {
+            let priorUser: Message | undefined;
+            if (m.role === "assistant") {
+              for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+                if (messages[cursor].role === "user") { priorUser = messages[cursor]; break; }
+              }
+            }
+            const promptPart = priorUser?.parts.find((part) => part.kind === "text");
+            const regeneratePrompt = priorUser?.requestText ?? (promptPart?.kind === "text" ? promptPart.text : undefined);
+            return <MessageView
+              key={m.id}
+              msg={m}
+              index={index}
+              imageSize={imageSize}
+              onImageSizeChange={setImageSize}
+              regeneratePrompt={regeneratePrompt}
+              regenerateAttachments={priorUser?.attachments}
+              canRegenerate={index === lastAssistantIndex && m.done}
+              onCopy={onCopy}
+              onRegenerate={onRegenerate}
+              onBranch={onBranch}
+            />;
+          })}
         </div>
       </div>
     </MusicPlaybackContext.Provider>
