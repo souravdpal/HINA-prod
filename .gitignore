@@ -28,7 +28,7 @@ htmlcov/
 
 # Generated outputs, research caches, and browser profiles
 **/search_data/
-**/outputs/
+/python/outputs/
 **/artifacts/
 **/.chrome_profile/
 *.pdf
