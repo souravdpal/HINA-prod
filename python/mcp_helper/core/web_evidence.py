@@ -16,6 +16,22 @@ def _clean_text(value: Any, limit: int) -> str:
     return text[:limit].strip()
 
 
+def _is_failed_source(item: dict[str, Any]) -> bool:
+    for key in ("status_code", "http_status", "status"):
+        val = item.get(key)
+        if isinstance(val, int) and val >= 400:
+            return True
+        if isinstance(val, str) and val.strip().isdigit() and int(val.strip()) >= 400:
+            return True
+    title = str(item.get("title") or "").strip().lower()
+    snippet = str(item.get("snippet") or item.get("text") or "").strip().lower()
+    if item.get("error") and not snippet:
+        return True
+    if re.match(r"^(?:404\b|page not found\b|not found\b|error 404\b)", title):
+        return True
+    return False
+
+
 def _public_result_url(value: Any) -> str:
     if not isinstance(value, str):
         return ""
@@ -37,7 +53,7 @@ def build_search_payload(query: str, data: dict[str, Any], *, max_sources: int =
     source_by_url: dict[str, dict[str, str]] = {}
     seen_urls: set[str] = set()
     for source in data.get("sources", []) if isinstance(data.get("sources"), list) else []:
-        if not isinstance(source, dict):
+        if not isinstance(source, dict) or _is_failed_source(source):
             continue
         url = _public_result_url(source.get("url"))
         if not url or url in seen_urls:
@@ -56,7 +72,7 @@ def build_search_payload(query: str, data: dict[str, Any], *, max_sources: int =
     findings: list[dict[str, str]] = []
     seen_passages: set[tuple[str, str]] = set()
     for passage in data.get("top_passages", []) if isinstance(data.get("top_passages"), list) else []:
-        if not isinstance(passage, dict):
+        if not isinstance(passage, dict) or _is_failed_source(passage):
             continue
         url = _public_result_url(passage.get("url"))
         text = _clean_text(passage.get("text"), 1600)

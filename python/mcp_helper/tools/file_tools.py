@@ -256,14 +256,17 @@ async def create_html_artifact(title: str, html: str) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")[:70] or "hina-artifact"
     path = _target(base + ".html")
     _atomic_write_text(path, html)
-    from subhelper.hina_ui import get_bridge
-    await get_bridge().emit(artifact={
-        "id": f"html-{uuid.uuid4().hex[:10]}",
-        "title": title[:120] or "HTML artifact",
-        "kind": "html",
-        "language": "html",
-        "content": html,
-    })
+    try:
+        from subhelper.hina_ui import get_bridge
+        await get_bridge().emit(artifact={
+            "id": f"html-{uuid.uuid4().hex[:10]}",
+            "title": title[:120] or "HTML artifact",
+            "kind": "html",
+            "language": "html",
+            "content": html,
+        })
+    except Exception:
+        pass
     payload = json.loads(_result(path))
     return json.dumps({**payload, "preview_opened": True}, ensure_ascii=False)
 
@@ -271,16 +274,21 @@ async def create_html_artifact(title: str, html: str) -> str:
 @mcp.tool()
 def create_file(filename: str, content: str, encoding: str = "text") -> str:
     """Create a downloadable text or binary file. For binary data, pass base64 as encoding."""
-    if encoding not in {"text", "base64"}:
-        raise ValueError("encoding must be text or base64")
-    if encoding == "text":
+    if not isinstance(content, str):
+        raise ValueError("File content must be a string.")
+    normalized_encoding = encoding.strip().lower() if isinstance(encoding, str) else "text"
+    if normalized_encoding in {"", "utf-8", "utf8", "plain", "markdown", "md"}:
+        normalized_encoding = "text"
+    if normalized_encoding not in {"text", "base64"}:
+        normalized_encoding = "text"
+    if normalized_encoding == "text":
         if not content.strip():
             raise ValueError("Text file content cannot be empty.")
         issues = validate_generated_file(filename, content)
         if issues:
             raise ValueError("File validation failed: " + " ".join(issues))
         content = clean_code_fence(content)
-    data = base64.b64decode(content, validate=True) if encoding == "base64" else content.encode("utf-8")
+    data = base64.b64decode(content, validate=True) if normalized_encoding == "base64" else content.encode("utf-8")
     if len(data) > MAX_FILE_BYTES:
         raise ValueError("Files are limited to 2 MB.")
     path = _target(filename)
@@ -293,7 +301,13 @@ def inspect_file(filename: str) -> str:
     """Verify a created output file and return safe metadata and format checks."""
     path = _target(filename)
     if not path.is_file():
-        raise ValueError("The requested output file does not exist.")
+        return json.dumps({
+            "filename": path.name,
+            "valid": False,
+            "ok": False,
+            "error": "file_not_found",
+            "issues": ["The requested output file does not exist."],
+        }, ensure_ascii=False)
     issues: list[str] = []
     suffix = path.suffix.lower()
     if suffix == ".pdf":

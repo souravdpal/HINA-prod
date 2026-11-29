@@ -11,11 +11,12 @@ const nextFile = path.join(frontendDirectory, "node_modules", "next", "dist", "b
 const mode = process.argv[2] === "start" ? "start" : "dev";
 const socketUrl = new URL(process.env.NEXT_PUBLIC_CHAT_WS_URL ?? "ws://127.0.0.1:8787");
 const isLoopback = ["localhost", "127.0.0.1", "::1"].includes(socketUrl.hostname);
-const gatewayHost = process.env.HINA_GATEWAY_HOST ?? socketUrl.hostname;
-const gatewayPort = Number(process.env.HINA_GATEWAY_PORT ?? socketUrl.port ?? 8787);
+const manageLocalGateway = isLoopback || process.env.HINA_MANAGE_LOCAL_GATEWAY === "true";
+const gatewayHost = process.env.HINA_GATEWAY_HOST ?? (isLoopback ? socketUrl.hostname : "127.0.0.1");
+const gatewayPort = Number(process.env.HINA_GATEWAY_PORT ?? (isLoopback ? socketUrl.port || 8787 : 8787));
 const healthHost = gatewayHost === "0.0.0.0" || gatewayHost === "::" ? "127.0.0.1" : gatewayHost;
 const healthUrl = new URL(`http://${healthHost}:${gatewayPort}/health`);
-const runEnvironment = isLoopback
+const runEnvironment = manageLocalGateway
   ? { ...process.env, HINA_GATEWAY_HOST: gatewayHost, HINA_GATEWAY_PORT: String(gatewayPort) }
   : process.env;
 
@@ -52,7 +53,7 @@ function shutdown(exitCode) {
 process.on("SIGINT", () => shutdown(130));
 process.on("SIGTERM", () => shutdown(143));
 
-if (isLoopback && !(await gatewayIsRunning())) {
+if (manageLocalGateway && !(await gatewayIsRunning())) {
   console.log(`Starting Hina chat gateway at ws://${gatewayHost}:${gatewayPort}…`);
   gatewayProcess = spawn(process.execPath, [gatewayFile], {
     cwd: repositoryDirectory,
@@ -76,7 +77,7 @@ if (isLoopback && !(await gatewayIsRunning())) {
     process.exitCode = 1;
     process.exit();
   }
-} else if (!isLoopback) {
+} else if (!manageLocalGateway) {
   console.log(`Using the configured chat gateway at ${socketUrl.origin}.`);
 } else {
   console.log(`Using the Hina chat gateway already running at ws://${gatewayHost}:${gatewayPort}.`);

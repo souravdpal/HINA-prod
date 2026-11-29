@@ -151,10 +151,12 @@ class ModelRegistry:
     PROVIDERS: dict[str, dict[Tier, list[str]]] = {
         "groq": {
             Tier.PRO: ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"],
-            Tier.MID: ["openai/gpt-oss-20b"],
+            Tier.MID: ["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-safeguard-20b"],
             Tier.LOW: [
                 "qwen/qwen3.8-27b",
+                "allam-2-7b",
                 "openai/gpt-oss-20b",
+                "openai/gpt-oss-safeguard-20b",
                 "canopylabs/orpheus-arabic-saudi",
                 "canopylabs/orpheus-v1-english",
                 "meta-llama/llama-prompt-guard-2-22m",
@@ -640,7 +642,7 @@ class AICaller:
     ):
         self.temperature = temperature
         self.max_tokens = max_tokens
-        self.request_timeout = max(3, min(30, int(request_timeout)))
+        self.request_timeout = max(3, min(45, int(request_timeout)))
         try:
             self.max_attempts = min(32, max(1, int(os.getenv("AI_MAX_MODEL_ATTEMPTS", "24"))))
         except ValueError:
@@ -670,6 +672,7 @@ class AICaller:
         self._provider_cooldown_until: dict[str, float] = {}
         self._provider_cooldown_lock = threading.Lock()
         self._disabled_providers: set[str] = set()
+        self._model_max_chars: dict[tuple[str, str], int] = {}
         self._preflight_sdks()
         self._sdk_clients: dict[tuple[str, str], Any] = {}
         self._sdk_client_lock = threading.Lock()
@@ -734,8 +737,12 @@ class AICaller:
         attempt_budget_used = 0
         provider_cooldowns: dict[str, float] = {}
         tried_keys: dict[str, set[str]] = {}
-        deadline = time.monotonic() + self.max_call_seconds
+        effective_budget = max(self.max_call_seconds, 75) if mode in (Mode.CODE, Mode.CODE_FILES) else self.max_call_seconds
+        deadline = time.monotonic() + effective_budget
+        prompt_chars = len(system_prompt) + len(user_content)
+        logger.debug('AI call mode=%s est_tokens=%d', mode.value, prompt_chars // 4)
         self._http_local.deadline = deadline
+        self._http_local.request_timeout = max(self.request_timeout, 30) if mode in (Mode.CODE, Mode.CODE_FILES) else self.request_timeout
 
         def call_model(spec: ModelSpec, request_messages: list[dict], key: str) -> dict:
             nonlocal attempt_budget_used, last_failure_reason
@@ -797,6 +804,10 @@ class AICaller:
             model_key = f"{spec.provider}:{spec.id}"
             if "not installed" in detail:
                 self._disabled_providers.add(spec.provider)
+            elif status_code == 413:
+                prev_cap = self._model_max_chars.get((spec.provider, spec.id))
+                new_cap = max(1000, prompt_chars - 200)
+                self._model_max_chars[(spec.provider, spec.id)] = min(prev_cap, new_cap) if prev_cap else new_cap
             elif outcome.get("status") == "billing_error" or status_code == 402:
                 self._disabled_providers.add(spec.provider)
                 logger.warning("Disabling provider '%s' for this process due to billing/quota error (HTTP 402).", spec.provider)
@@ -848,6 +859,9 @@ class AICaller:
                 if time.monotonic() < self._provider_cooldown_until.get(spec.provider, 0.0):
                     continue
             if self.cooldowns.is_cooling(f"{spec.provider}:{spec.id}"):
+                continue
+            max_chars_cap = self._model_max_chars.get((spec.provider, spec.id))
+            if max_chars_cap is not None and prompt_chars >= max_chars_cap:
                 continue
 
             pool = self.keypools.get(spec.provider)
@@ -1243,8 +1257,9 @@ class AICaller:
 
     def _effective_timeout(self) -> float:
         deadline = getattr(self._http_local, "deadline", None)
-        remaining = deadline - time.monotonic() if deadline is not None else self.request_timeout
-        return max(1.0, min(float(self.request_timeout), remaining))
+        base_timeout = float(getattr(self._http_local, "request_timeout", self.request_timeout))
+        remaining = deadline - time.monotonic() if deadline is not None else base_timeout
+        return max(1.0, min(base_timeout, remaining))
 
     def _cached_sdk_client(self, provider: str, key: str, factory, *, variant: str = ""):
         fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()

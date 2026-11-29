@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+_SKILL_CACHE: dict[Path, tuple[float, "SkillPlaybook"]] = {}
 MAX_SKILL_CHARS = 8_000
 MAX_ACTIVE_SKILL_CONTEXT = 14_000
 
@@ -53,12 +54,16 @@ def load_skill(server_name: str, entry: Any) -> SkillPlaybook | None:
     if path.suffix.lower() != ".md" or not path.is_file():
         return None
     try:
+        mtime = path.stat().st_mtime
+        cached = _SKILL_CACHE.get(path)
+        if cached and cached[0] == mtime:
+            return cached[1]
         content = path.read_text(encoding="utf-8").strip()[:MAX_SKILL_CHARS]
     except OSError:
         return None
     ui = entry.get("ui") if isinstance(entry.get("ui"), dict) else {}
     label = str(ui.get("label") or server_name)
-    return SkillPlaybook(
+    playbook = SkillPlaybook(
         server=server_name,
         label=label,
         path=relative,
@@ -69,6 +74,8 @@ def load_skill(server_name: str, entry: Any) -> SkillPlaybook | None:
         guards=_section(content, ("Guards", "Edge cases", "Safety", "Constraints")) or "Use only tools discovered from this connected MCP server.",
         full_text=content,
     )
+    _SKILL_CACHE[path] = (mtime, playbook)
+    return playbook
 
 
 def load_active_skills(

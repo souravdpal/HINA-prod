@@ -49,7 +49,13 @@ async def web_search(
     fast: bool = False,
 ) -> str:
     """Search the web and return source-linked findings, excerpts, and diagnostics."""
-    query = query.strip()[:500]
+    query = re.sub(
+        r"^\s*(?:(?:please|can you|could you|would you|help me)\s+)*(?:search(?:\s+online|\s+the\s+web)?(?:\s+(?:for|about))?|look\s+up)\s+",
+        "",
+        (query or "").strip(),
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(r"\s+", " ", query).strip(" .,!?;:")[:500]
     if not query:
         return json.dumps({"error": "Enter a search query."})
     try:

@@ -696,7 +696,7 @@ class GoogleAIModeScraper:
                 self.driver = uc.Chrome(options=uc_options)
                 return
             except ImportError:
-                logger.warning("undetected-chromedriver not installed; using standard Selenium.")
+                logger.debug("undetected-chromedriver not installed; using standard Selenium.")
 
         options = Options()
         if self.headless:

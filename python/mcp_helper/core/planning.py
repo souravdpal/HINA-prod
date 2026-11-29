@@ -44,16 +44,66 @@ _SENSITIVE_MEMORY_RE = re.compile(
 )
 
 
+_DOCKER_REQUEST_RE = re.compile(
+    r"\b(?:docker|dcoker|doker|sandbox|container|conatiner|workplace|export\s+(?:that|the)?\s*file|stage\s+(?:this|that|the)?\s*file|ephemeral\s+container|install\s+(?:these\s+|the\s+)?depend\w*|pip\s+install|apt(?:-get)?\s+install|pacman\s+-S)\b|"
+    r"\b(?:run|execute|test|debug|verify)\b.{0,30}\b(?:code|script|file|python|node|bash|snippet|fibonacci|recursion)\b",
+    re.IGNORECASE,
+)
+_YOUTUBE_REQUEST_RE = re.compile(r"\b(?:youtube|yt|video|videos)\b", re.IGNORECASE)
+_GITHUB_REQUEST_RE = re.compile(r"\b(?:github|repo|repository|pull\s+request|issue|issues|commit|commits)\b", re.IGNORECASE)
+_NOTION_REQUEST_RE = re.compile(r"\b(?:notion|workspace\s+page|notion\s+database)\b", re.IGNORECASE)
+_SYSTEM_REQUEST_RE = re.compile(
+    r"\b(?:cpu|ram|memory\s+usage|disk\s+space|disk\s+usage|storage|processes|running\s+processes|sensors?|sneors|temp(?:erature)?s?|thermal|fan|battery|neofetch|htop|btop|top|ps|df|free|specs|system\s+specs|hardware|kernel|distro|resources?|"
+    r"systemd|services?|uptime|load\s+average|system\s+(?:info|status|stats|metrics|telemetry|health)|"
+    r"host\s+(?:info|stats|metrics))\b",
+    re.IGNORECASE,
+)
+_ARTIFACT_REQUEST_RE = re.compile(
+    r"\b(?:build|create|make|design|write|generate)\b.{0,40}"
+    r"\b(?:artifact|canvas|html|web\s*app|webapp|dashboard|calculator|game|widget|chart|diagram|interactive)\b",
+    re.IGNORECASE,
+)
+_MUSIC_REQUEST_RE = re.compile(
+    r"\b(?:play|pause|resume|stop|music|song|songs|track|tracks|playlist|recommend(?:ations?)?|top\s+tracks|now\s+playing)\b",
+    re.IGNORECASE,
+)
+_LOCAL_SYSTEM_SEARCH_BLOCK_RE = re.compile(
+    r"\b(?:my\s+(?:system|machine|computer|pc|laptop|host|os|cpu|ram|disk)|running\s+processes|systemd|localhost)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_search_keywords(text: str) -> str:
+    cleaned = re.sub(
+        r"^\s*(?:(?:please|can you|could you|would you|help me)\s+)*"
+        r"(?:search(?:\s+online|\s+the\s+web)?(?:\s+(?:for|about))?|research|look\s+up|find|check|tell\s+me\s+about)\s+",
+        "",
+        text.strip(),
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+(?:please|thanks?)\s*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!?;:-")
+    return cleaned[:200]
+
+
 def is_memory_request(user_text: str) -> bool:
     return bool(_MEMORY_REQUEST_RE.search(user_text))
 
 
+_CODE_OR_FILE_EXT_RE = re.compile(
+    r"\.(?:py|js|jsx|ts|tsx|md|txt|pdf|zip|csv|json|html?|css|png|jpe?g|svg|xml|ya?ml|sql|sh|go|rs|c|cpp|docx?|xlsx?|pptx?)$",
+    re.IGNORECASE,
+)
+
+
 def infer_website_url(user_text: str) -> str | None:
-    """Return a URL when the user asks Hina to inspect a named website."""
+    """Return a URL when the user provides a website URL or domain."""
     match = _WEBSITE_URL_RE.search(user_text or "")
-    if not match or not _WEBSITE_INTENT_RE.search(user_text):
+    if not match:
         return None
     value = match.group(0).rstrip(".,!?;:)")
+    if not value.lower().startswith(("http://", "https://")) and _CODE_OR_FILE_EXT_RE.search(value):
+        return None
     return value if value.lower().startswith(("http://", "https://")) else f"https://{value}"
 
 
@@ -99,9 +149,16 @@ def _tool_request_needs_planning(user_text: str) -> bool:
         or is_memory_request(user_text)
         or _requested_memory_note(user_text)
         or infer_website_url(user_text)
+        or _DOCKER_REQUEST_RE.search(user_text)
+        or _YOUTUBE_REQUEST_RE.search(user_text)
+        or _GITHUB_REQUEST_RE.search(user_text)
+        or _NOTION_REQUEST_RE.search(user_text)
+        or _SYSTEM_REQUEST_RE.search(user_text)
+        or _ARTIFACT_REQUEST_RE.search(user_text)
+        or _MUSIC_REQUEST_RE.search(user_text)
         or re.search(
             r"\b(?:search|research|look\s+up|browse|find|latest|recent|current|today|compare|"
-            r"images?|photos?|pictures?|pics?|screenshots?|play|pause|resume|stop)\b",
+            r"images?|photos?|pictures?|pics?|screenshots?|pinterest|pinsert)\b",
             user_text,
             flags=re.IGNORECASE,
         )
@@ -115,7 +172,9 @@ def _likely_mcp_servers(user_text: str, configured_servers: List[str]) -> List[s
     elif is_contextual_followup(user_text):
         requested.update(configured_servers)
     image_query = infer_image_query(user_text)
-    if re.search(r"\b(?:images?|photos?|pictures?|pics?|screenshots?)\b", user_text, re.I):
+    if re.search(r"\b(?:pinterest|pinsert)\b", user_text, re.I):
+        requested.add("pinterest")
+    elif re.search(r"\b(?:images?|photos?|pictures?|pics?|screenshots?)\b", user_text, re.I):
         requested.add("image-search")
     if infer_research_file_query(user_text) or infer_research_pdf_query(user_text) or infer_discussion_research_query(user_text) or infer_web_research_query(user_text) or re.search(
         r"\b(?:research|latest|recent|current|today|compare|news|interviews?|film|movie|laptop|price)\b",
@@ -127,14 +186,24 @@ def _likely_mcp_servers(user_text: str, configured_servers: List[str]) -> List[s
         requested.add("web-research")
     if image_query and infer_current_research_query(user_text, image_query):
         requested.add("web-research")
-    if re.search(r"\b(?:play|pause|resume|stop|music|song|track)\b", user_text, re.I):
+    if _MUSIC_REQUEST_RE.search(user_text):
         requested.add("music")
-    if _is_file_tool_request(user_text):
+    if _is_file_tool_request(user_text) or _ARTIFACT_REQUEST_RE.search(user_text):
         requested.add("file-tools")
     if is_memory_request(user_text) or _requested_memory_note(user_text):
         requested.add("memory")
+    if _DOCKER_REQUEST_RE.search(user_text):
+        requested.add("docker-sandbox")
+    if _YOUTUBE_REQUEST_RE.search(user_text):
+        requested.add("youtube")
+    if _GITHUB_REQUEST_RE.search(user_text):
+        requested.add("github")
+    if _NOTION_REQUEST_RE.search(user_text):
+        requested.add("notion")
+    if _SYSTEM_REQUEST_RE.search(user_text):
+        requested.add("system-info")
     if not requested:
-        return configured_servers
+        return [name for name in configured_servers if name not in {"notion", "github"}]
     return [name for name in configured_servers if name in requested]
 
 
@@ -161,8 +230,14 @@ def _fallback_plan(user_text: str, available_tools: set[str]) -> List[Dict[str, 
         web_query = research_pdf_search_query(pdf_query)
     elif website_url:
         web_query = None
-    elif not web_query and not image_query and re.search(r"\b(?:research|find|search|latest|recent|current|compare)\b", user_text, re.I):
-        web_query = user_text.strip()
+    elif (
+        not web_query
+        and not image_query
+        and not _LOCAL_SYSTEM_SEARCH_BLOCK_RE.search(user_text)
+        and not _DOCKER_REQUEST_RE.search(user_text)
+        and re.search(r"\b(?:research|find|search|latest|recent|current|compare)\b", user_text, re.I)
+    ):
+        web_query = _clean_search_keywords(user_text)
     if web_query and "web_search" in available_tools:
         steps.append({
             "purpose": "Find current, source-linked information for the request.",
@@ -180,6 +255,14 @@ def _fallback_plan(user_text: str, available_tools: set[str]) -> List[Dict[str, 
             "tool": "read_website",
             "arguments": {"url": website_url, "max_chars": 6500},
         })
+    if _YOUTUBE_REQUEST_RE.search(user_text) and "yt_finder" in available_tools and not _MUSIC_REQUEST_RE.search(user_text):
+        yt_query = _clean_search_keywords(re.sub(r"\b(?:youtube|yt|video|videos)\b", "", user_text, flags=re.I))
+        if yt_query:
+            steps.append({
+                "purpose": "Find the requested YouTube video.",
+                "tool": "yt_finder",
+                "arguments": {"query": yt_query},
+            })
     if image_query and "search_images" in available_tools:
         steps.append({
             "purpose": "Find relevant images requested by the user.",
@@ -242,7 +325,8 @@ def _planner_prompt(tool_catalog: List[Dict[str, Any]], skill_context: str = "")
     catalog = json.dumps(tool_catalog, ensure_ascii=False, separators=(",", ":"))
     return (
         "You are Hina's task planner. Convert the request into the smallest set of concrete tool "
-        "steps that can satisfy it. Cover every requested objective, use current search for current "
+        "steps that can satisfy it. Decompose multi-part requests so EVERY independent objective has its own tool step "
+        "(for example, music + web search, or code + docker_run_test). Use current search for current "
         "facts, and use image search when images are requested. Avoid duplicate or speculative calls. "
         "When a user provides a website URL and asks about that site, call read_website on that exact URL before making claims. "
         f"Choose only tools in this catalog: {catalog}\n"

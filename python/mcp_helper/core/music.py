@@ -494,11 +494,20 @@ async def _handle_music_control_locked(action: str, position: Any = None, video_
     global _MUSIC_HISTORY_ID
 
     if action == "sync":
-        if _MUSIC_PLAYBACK:
-            _refresh_music_recommendations()
         event = _music_snapshot_event()
         if event:
             await bridge.send(_music_wire_event(event))
+        await bridge.send({"type": "music_control_result", "ok": True})
+        return
+
+    if action in {"pause", "resume", "stop"}:
+        if _MUSIC_PLAYBACK:
+            new_state = "paused" if action == "pause" else ("playing" if action == "resume" else "stopped")
+            _MUSIC_PLAYBACK = {**_MUSIC_PLAYBACK, "state": new_state}
+            if action == "stop":
+                _MUSIC_PLAYBACK["currentTime"] = 0.0
+            await bridge.send(_music_wire_event(_music_snapshot_event() or {}))
+        await bridge.send({"type": "music_control_result", "ok": True})
         return
 
     if action not in {"next", "previous", "play"}:

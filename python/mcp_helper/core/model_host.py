@@ -91,7 +91,7 @@ from core.planning import (  # noqa: E402
 
 _load_env_files()
 
-from core.llm_client import AICaller, Format, JSONSanitizer, Mode  # noqa: E402
+from core.llm_client import AICaller, Format, JSONSanitizer, Mode, parse_code_files  # noqa: E402
 from subhelper.hina_ui import get_bridge, UI_SYSTEM_PROMPT  # noqa: E402
 
 bridge = get_bridge()
@@ -101,6 +101,8 @@ _TURN_MEMORY_CONTEXT: ContextVar[str] = ContextVar("hina_turn_memory_context", d
 _TURN_SKILL_CONTEXT: ContextVar[str] = ContextVar("hina_turn_skill_context", default="")
 _TURN_RESOLVED_REQUEST: ContextVar[str] = ContextVar("hina_turn_resolved_request", default="")
 _TURN_CONTEXT_DETAILS: ContextVar[Dict[str, Any]] = ContextVar("hina_turn_context_details", default={})
+_TURN_THINKING: ContextVar[bool] = ContextVar("hina_turn_thinking", default=False)
+_TURN_ATTACHMENTS: ContextVar[List[str]] = ContextVar("hina_turn_attachments", default=[])
 _bridge_emit = bridge.emit
 
 
@@ -130,7 +132,7 @@ ai_caller = AICaller(
     request_timeout=int(os.getenv("AI_REQUEST_TIMEOUT", "15")),
 )
 
-SELF_TRACKING_TOOLS = {"web_search", "read_website"}
+SELF_TRACKING_TOOLS = {"web_search", "read_website", "docker_session_exec"}
 TOOL_TIMEOUT_SECONDS = {
     "web_search": 75,
     "read_website": 55,
@@ -141,6 +143,52 @@ TOOL_TIMEOUT_SECONDS = {
     "ui_send": 15,
 }
 OUTPUT_DIR = BASE_DIR / "outputs"
+
+TURN_STATE_DIR = HERE / "data" / "turn_state"
+
+def _docker_ledger(observations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows = [
+        o for o in observations
+        if o.get("tool") in {"docker_session_exec", "docker_run_test", "docker_switch_distro"}
+    ]
+    out: List[Dict[str, Any]] = []
+    for idx, obs in enumerate(rows, 1):
+        output = obs.get("output") if isinstance(obs.get("output"), dict) else {}
+        out.append({
+            "step": idx,
+            "tool": obs.get("tool"),
+            "ok": bool(obs.get("ok")),
+            "exit_code": output.get("exit_code"),
+            "summary": str(obs.get("summary") or "")[:200],
+            "err": str(output.get("stderr") or obs.get("error") or "")[-350:],
+        })
+    return out
+
+
+
+
+def _load_turn_state(session_id: str) -> Dict[str, Any]:
+    try:
+        safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "-", (session_id or "default")).strip("-")[:48] or "default"
+        target = TURN_STATE_DIR / f"{safe_id}.json"
+        if target.is_file():
+            data = json.loads(target.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+def _save_turn_state(session_id: str, payload: Dict[str, Any]) -> None:
+    try:
+        TURN_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "-", (session_id or "default")).strip("-")[:48] or "default"
+        target = TURN_STATE_DIR / f"{safe_id}.json"
+        tmp = TURN_STATE_DIR / f".{safe_id}.{uuid.uuid4().hex[:6]}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        logger.debug("Could not persist turn_state JSON", exc_info=True)
+
 
 
 async def _announce_skill_read(skill: Any) -> None:
@@ -292,17 +340,7 @@ async def _run_direct_mcp_turn(
         async with AsyncExitStack() as stack:
             _, server_stack, session, listed = await _connect_mcp_server(server_name, params)
             stack.push_async_exit(server_stack.__aexit__)
-            skill = load_skill(server_name, config)
-            if skill:
-                discovered = [tool.name for tool in listed.tools]
-                bound = [name for name in (skill.required_tools or tuple(discovered)) if name in discovered]
-                if bound:
-                    await bridge.emit(status=f"Binding MCP tools for {display_name}…", icon="Wrench")
-                    await bridge.send({"tool": {
-                        "id": uuid.uuid4().hex[:8], "name": "bind_mcp_tools", "state": "ok",
-                        "summary": f"Bound MCP tools: {', '.join(bound[:8])}",
-                        "args": {"server": display_name, "tools": bound[:8]},
-                    }})
+            # Skip synthetic read_skill/bind_mcp_tools cards on direct @ commands.
             if not any(tool.name == tool_name for tool in listed.tools):
                 raise RuntimeError(f"Tool '{tool_name}' is not available on {display_name}.")
             result = await asyncio.wait_for(
@@ -366,7 +404,7 @@ async def _run_direct_mcp_turn(
                 await bridge.emit(text=tool_output or "Music command completed.", done=True)
             return
 
-        if server_name in {"web-research", "image-search"}:
+        if server_name in {"web-research", "image-search", "pinterest"}:
             observation = _compact_tool_observation(
                 tool_name,
                 tool_output,
@@ -576,14 +614,19 @@ async def _call_registry_async(
     context_details = _TURN_CONTEXT_DETAILS.get()
     if memory_context and context_details.get("source") != "recent_turn":
         query = f"Relevant conversation context (use only if it helps; current request takes priority):\n{memory_context}\n\nCurrent request/data:\n{query}"
+    thinking_on = _TURN_THINKING.get()
+    effective_mode = mode
+    if thinking_on and fmt == Format.TEXT and mode in {Mode.HUMAN, Mode.SUMMARIZER, Mode.AGENT}:
+        effective_mode = Mode.COMPLEX
     return await asyncio.to_thread(
         ai_caller.call,
         prompt=prompt,
         query=query,
-        mode=mode,
+        mode=effective_mode,
         format=fmt,
         json_schema_hint=json_schema_hint,
         max_tokens=max_tokens,
+        thinking=thinking_on,
     )
 
 
@@ -616,7 +659,8 @@ async def _generate_artifact_source(user_request: str, filename: str, draft: str
     if not result.ok:
         return "", result.error or "The code model did not return a complete file."
     source = clean_code_fence(result.text)
-    if contains_internal_tool_markup(source) or _looks_like_generation_refusal(source):
+    looks_like_html = bool(re.search(r"<!doctype\s+html|<html\b", source, re.I))
+    if contains_internal_tool_markup(source) or (not looks_like_html and _looks_like_generation_refusal(source)):
         return "", "The code model returned control text or a refusal instead of file source."
     return source, ""
 
@@ -1004,11 +1048,12 @@ async def _synthesize_and_emit(
     file_stem: Optional[str] = None,
     failure_detail: Optional[str] = None,
     search_retry_failure: Optional[str] = None,
+    uninvoked_tools: Optional[List[str]] = None,
 ) -> None:
     observations = [item for item in observations if not item.get("ignored")]
     created_files = [
         item for item in observations
-        if item.get("ok") and item.get("tool") in {"create_file", "create_pdf", "create_zip", "create_html_artifact"}
+        if item.get("ok") and item.get("tool") in {"create_file", "create_pdf", "create_zip", "create_html_artifact", "docker_export_file"}
     ]
     if created_files:
         downloads: list[str] = []
@@ -1066,10 +1111,11 @@ async def _synthesize_and_emit(
             " bullet points, and a Sources list."
         )
     links, images = _observation_assets(observations)
-    image_tool_was_used = any(item.get("tool") == "search_images" for item in observations)
-    if (infer_image_query(user_request) or image_tool_was_used) and not image_pdf_requested:
+    image_tool_was_used = any(item.get("tool") in {"search_images", "search_pinterest"} for item in observations)
+    other_tools_used = any(item.get("tool") not in {"search_images", "search_pinterest", None} for item in observations)
+    if (infer_image_query(user_request) or image_tool_was_used) and not image_pdf_requested and not other_tools_used:
         if images:
-            await bridge.emit(images=images[:20], done=True)
+            await bridge.emit(images=images[:60], done=True)
         else:
             await bridge.emit(text="No image results were returned.", done=True)
         return
@@ -1084,9 +1130,13 @@ async def _synthesize_and_emit(
             str(context_for_answer.get("previous_user_request") or ""),
         ] if part
     )
+    ledger = _docker_ledger(observations)
     evidence = {
-        "observations": observations[:MAX_PLANNED_TOOL_CALLS],
+        "observations": observations[-8:],
+        "docker_ledger": ledger[-10:],
+        "docker_final_ok": bool(ledger) and ledger[-1].get("ok") is True,
         "evaluation": _evaluate_observations(evaluation_request, observations),
+        "uninvoked_tools": uninvoked_tools or [],
         "planning_note": failure_detail or "",
         "chat_context": context_for_answer,
     }
@@ -1151,10 +1201,15 @@ async def _synthesize_and_emit(
 
     if file_query:
         file_content = answer
-        if links:
-            file_content += "\n\nSources\n" + "\n".join(
-                f"- {item['title']}: {item['url']}" for item in links[:6]
-            )
+        if links and not re.search(r"^#{0,3}\s*Sources\b", file_content, flags=re.IGNORECASE | re.MULTILINE):
+            if file_ext == ".md":
+                file_content += "\n\n## Sources\n" + "\n".join(
+                    f"- [{item['title']}]({item['url']})" for item in links[:6]
+                )
+            else:
+                file_content += "\n\nSources\n" + "\n".join(
+                    f"- {item['title']}: {item['url']}" for item in links[:6]
+                )
         file_id = uuid.uuid4().hex[:8]
         file_title = file_stem or f"Research {file_query[:72]}"
         await bridge.emit(tool={
@@ -1192,7 +1247,12 @@ async def _synthesize_and_emit(
             answer += f"\n\nI couldn't save the text file: {str(save_error).splitlines()[0]}"
 
     download_links = [link for link in links if str(link.get("url", "")).startswith("/api/outputs/")]
-    await bridge.emit(text=answer, links=download_links, done=True)
+    await bridge.emit(
+        text=answer,
+        links=download_links,
+        images=images[:20] if images else None,
+        done=True,
+    )
 
 
 async def _run_planned_agent_turn(
@@ -1237,22 +1297,15 @@ async def _run_planned_agent_turn(
         str(schema.get("name")) for schema in tool_schemas
         if schema.get("name") and schema.get("name") != "ui_send"
     })
-    for skill in active_skills:
-        bound = [name for name in (skill.required_tools or tuple(tools_by_server.get(skill.server, [])))
-                 if name in tools_by_server.get(skill.server, [])]
-        if bound:
-            await bridge.emit(status=f"Binding MCP tools for {skill.label}…", icon="Wrench")
-            await bridge.send({"tool": {
-                "id": uuid.uuid4().hex[:8], "name": "bind_mcp_tools", "state": "ok",
-                "summary": f"Bound MCP tools: {', '.join(bound[:8])}",
-                "args": {"server": skill.label, "tools": bound[:8]},
-            }})
+    # Skill playbooks are already loaded into _TURN_SKILL_CONTEXT; avoid noisy per-server tool cards.
 
-    if not _tool_request_needs_planning(user_text):
+    if not _tool_request_needs_planning(user_text) and not _TURN_THINKING.get():
         direct = await _call_registry_async(
             prompt=(
                 "You are Hina, a helpful assistant in a chat app. Answer the user's message directly "
-                "in clear, natural Markdown. Do not output JSON, tool-call markup, or internal status text."
+                "in clear, natural Markdown. If relevant conversation history or memory context is provided, "
+                "use it naturally—do not claim you lack cross-session memory when prior context is present. "
+                "Do not output JSON, tool-call markup, or internal status text."
             ),
             query=agent_request,
             mode=Mode.HUMAN,
@@ -1285,18 +1338,7 @@ async def _run_planned_agent_turn(
             "required": params.get("required", []),
         })
 
-    if capability_summary:
-        await bridge.send({"tool": {
-            "id": uuid.uuid4().hex[:8], "name": "tool_catalog", "state": "ok",
-            "summary": "Connected tools: " + ", ".join(connected_tool_names[:16]),
-            "args": {
-                "connected_tools": connected_tool_names[:32],
-                "servers": [
-                    {"name": server.get("label"), "status": server.get("status")}
-                    for server in manifest.get("servers", []) if server.get("status") != "not_checked"
-                ],
-            },
-        }})
+    # Connected capabilities are passed to the planner prompt without emitting a synthetic tool_catalog card.
 
     await bridge.emit(status="Planning the steps…", icon="Brain")
     is_file_request = _is_file_tool_request(user_text)
@@ -1578,7 +1620,7 @@ async def _run_planned_agent_turn(
         purpose = step["purpose"]
         server_name = tool_to_server[name]
         call_id = uuid.uuid4().hex[:8]
-        self_tracking = name in SELF_TRACKING_TOOLS and server_name == "web-research"
+        self_tracking = name in SELF_TRACKING_TOOLS and server_name in {"web-research", "docker-sandbox"}
         args = dict(args)
         content_key = "html" if name == "create_html_artifact" else "content"
         filename = str(args.get("filename") or "")
@@ -1588,6 +1630,49 @@ async def _run_planned_agent_turn(
             reason = "Image search returned no usable results, so I did not create a text-only PDF."
             await bridge.send({"tool": {"id": call_id, "name": name, "state": "error", "summary": reason[:160]}})
             return index, {"tool": name, "purpose": purpose, "ok": False, "error": reason}
+        if name in {"create_file", "create_pdf", "create_zip", "create_html_artifact"} and step.get("input_from"):
+            upstream_failed = [
+                completed[idx] for idx, s in unique_steps
+                if s.get("id") in step.get("input_from", []) and idx in completed and not completed[idx].get("ok")
+            ]
+            if upstream_failed:
+                reason = "Aborted file creation because upstream data retrieval failed or returned no usable results."
+                await bridge.send({"tool": {"id": call_id, "name": name, "state": "error", "summary": reason[:160]}})
+                return index, {"tool": name, "purpose": purpose, "ok": False, "error": reason}
+
+        if name in {"docker_run_test", "docker_session_exec", "docker_stage_files", "docker_export_file", "docker_destroy_session"}:
+            if not args.get("session_id") and _TURN_SESSION_ID.get():
+                args["session_id"] = _TURN_SESSION_ID.get()
+        if name in {"docker_run_test", "docker_session_exec", "docker_stage_files"} and "files" in args:
+            raw_files = args.get("files")
+            if isinstance(raw_files, str):
+                stripped = raw_files.strip()
+                if not stripped:
+                    args.pop("files", None)
+                elif stripped.startswith("{"):
+                    try:
+                        parsed_files = json.loads(stripped)
+                        if isinstance(parsed_files, dict):
+                            args["files"] = parsed_files
+                        else:
+                            args.pop("files", None)
+                    except json.JSONDecodeError:
+                        args["filename"] = args.get("filename") or stripped
+                        args.pop("files", None)
+                else:
+                    args["filename"] = args.get("filename") or stripped
+                    args.pop("files", None)
+            elif isinstance(raw_files, list):
+                if raw_files and not args.get("filename"):
+                    args["filename"] = str(raw_files[0])
+                args.pop("files", None)
+            elif not isinstance(raw_files, dict):
+                args.pop("files", None)
+        schema_props = (schema_by_name[name].get("parameters") or {}).get("properties")
+        if isinstance(schema_props, dict) and schema_props:
+            args = {k: v for k, v in args.items() if k in schema_props}
+        if name == "create_pdf" and not isinstance(args.get("images"), list):
+            args.pop("images", None)
         problems = validate_tool_arguments(schema_by_name[name].get("parameters"), args)
         if problems:
             return index, {"tool": name, "purpose": purpose, "ok": False, "error": "; ".join(problems[:3])}
@@ -1718,6 +1803,14 @@ async def _run_planned_agent_turn(
 
         parsed_output = _parse_tool_payload(raw_output)
         observation = _compact_tool_observation(name, raw_output, purpose, ok=tool_ok)
+        if observation.get("ok") and name == "create_html_artifact" and isinstance(args.get("html"), str):
+            await bridge.emit(artifact={
+                "id": f"html-{uuid.uuid4().hex[:10]}",
+                "title": str(args.get("title") or "HTML artifact")[:120],
+                "kind": "html",
+                "language": "html",
+                "content": str(args["html"]),
+            })
         if observation.get("ok") and name in {"create_pdf", "create_file", "create_zip", "create_html_artifact"}:
             created_name = ""
             if isinstance(parsed_output, dict):
@@ -1988,9 +2081,174 @@ async def _run_planned_agent_turn(
         if not pdf_observation.get("ok"):
             pdf_failure = str(pdf_observation.get("error") or "The requested PDF could not be created.")
 
+    docker_session = tool_to_session.get("docker_session_exec") or tool_to_session.get("docker_run_test")
+    ledger = _docker_ledger(observations)
+    if docker_session and ledger and not ledger[-1].get("ok") and not bridge.cancelled:
+        seen_cmds: dict[str, int] = {}
+        for turn in range(1, 11):
+            if bridge.cancelled:
+                break
+            ledger = _docker_ledger(observations)
+            last_obs = next(
+                (o for o in reversed(observations) if o.get("tool") in {"docker_session_exec", "docker_run_test"}),
+                {},
+            )
+            await bridge.emit(
+                status=f"Docker agent step {turn}/10: analyzing output & choosing next action…",
+                icon="Wrench",
+            )
+            dec_res = await _call_registry_async(
+                prompt=(
+                    "You are an autonomous Docker debugging agent in a persistent Linux workspace. "
+                    "Read the ledger (exit_code, stdout, stderr) and decide ONE next action to solve the error and verify the user's goal. "
+                    "Inspect files/archives before guessing, create a venv if needed for packages, patch code cleanly, and ALWAYS run a verification command before returning done='success'. "
+                    "Never create fake stub binaries or add `|| true`. "
+                    'Return ONLY JSON: {"thought": str, "status_message": str, "switch_distro": str|null, "command": str|null, "done": "success"|"blocked"|null}.'
+                ),
+                query=json.dumps({
+                    "user_request": agent_request[:2000],
+                    "ledger": ledger[-10:],
+                    "last_output": last_obs.get("output") or last_obs.get("summary") or last_obs.get("error"),
+                }, ensure_ascii=False, default=str),
+                mode=Mode.AGENT,
+                fmt=Format.JSON,
+                json_schema_hint={
+                    "type": "object",
+                    "properties": {
+                        "thought": {"type": "string"},
+                        "status_message": {"type": "string"},
+                        "switch_distro": {"type": ["string", "null"]},
+                        "command": {"type": ["string", "null"]},
+                        "done": {"type": ["string", "null"]},
+                    },
+                    "required": ["thought", "status_message"],
+                },
+                max_tokens=600,
+            )
+            dec = dec_res.data if dec_res.ok and isinstance(dec_res.data, dict) else (
+                JSONSanitizer.extract_and_parse(dec_res.text) if dec_res.ok else None
+            )
+            if not isinstance(dec, dict) or dec.get("done") in {"success", "blocked"}:
+                break
+            switch_distro = str(dec.get("switch_distro") or "").strip().lower()
+            cmd = str(dec.get("command") or "").strip()
+            if not cmd and not switch_distro:
+                break
+            if cmd:
+                seen_cmds[cmd] = seen_cmds.get(cmd, 0) + 1
+                if seen_cmds[cmd] > 1:
+                    break
+            if switch_distro and "docker_switch_distro" in tool_to_session:
+                await bridge.emit(status=f"Switching Docker workplace to {switch_distro}…", icon="Terminal")
+                _, sw_obs = await execute_step(
+                    len(unique_steps) + len(observations) + 1,
+                    {
+                        "id": f"docker_switch_{turn}",
+                        "action": "docker_switch_distro",
+                        "purpose": f"Switch Docker workplace to {switch_distro}",
+                        "tool": "docker_switch_distro",
+                        "arguments": {"distro": switch_distro},
+                        "input_from": [],
+                        "output_key": f"docker_switch_{turn}_result",
+                    },
+                )
+                observations.append(sw_obs)
+            if cmd:
+                smsg = str(dec.get("status_message") or f"Running step {turn} in Docker…")[:140]
+                await bridge.emit(status=smsg, icon="Terminal")
+                _, step_obs = await execute_step(
+                    len(unique_steps) + len(observations) + 1,
+                    {
+                        "id": f"docker_dbg_{turn}",
+                        "action": "docker_session_exec",
+                        "purpose": smsg,
+                        "tool": "docker_session_exec",
+                        "arguments": {"command": cmd, "timeout_sec": 60},
+                        "input_from": [],
+                        "output_key": f"docker_dbg_{turn}_result",
+                    },
+                )
+                observations.append(step_obs)
+
+    critic_review: Dict[str, Any] = {"passed": True, "reason": "Skipped"}
+    if not bridge.cancelled and observations and (_TURN_THINKING.get() or _TURN_ATTACHMENTS.get()):
+        await bridge.emit(status="Critiquing execution against your intent…", icon="Check")
+        critic_res = await _call_registry_async(
+            prompt=(
+                "You are Hina's post-execution critic. Compare the user's request against the tool observations. "
+                "Check if the user's actual intent was fulfilled (e.g., if a file was supposed to be fixed, tested with exit_code 0, "
+                "and exported via docker_export_file, verify all of those happened). "
+                'Return ONLY JSON: {"passed": bool, "reason": str, "followup_tool": str|null, "followup_args": object}.'
+            ),
+            query=json.dumps({
+                "user_request": agent_request[:3000],
+                "attachments": _TURN_ATTACHMENTS.get(),
+                "observations": observations[-8:],
+                "docker_ledger": _docker_ledger(observations)[-8:],
+                "available_tools": sorted(available_tools),
+            }, ensure_ascii=False, default=str),
+            mode=Mode.SUMMARIZER,
+            fmt=Format.JSON,
+            json_schema_hint={
+                "type": "object",
+                "properties": {
+                    "passed": {"type": "boolean"},
+                    "reason": {"type": "string"},
+                    "followup_tool": {"type": ["string", "null"]},
+                    "followup_args": {"type": "object"},
+                },
+                "required": ["passed", "reason"],
+            },
+            max_tokens=450,
+        )
+        parsed_critic = critic_res.data if critic_res.ok and isinstance(critic_res.data, dict) else (
+            JSONSanitizer.extract_and_parse(critic_res.text) if critic_res.ok else None
+        )
+        if isinstance(parsed_critic, dict):
+            critic_review = parsed_critic
+            ftool = parsed_critic.get("followup_tool")
+            fargs = parsed_critic.get("followup_args")
+            if (
+                parsed_critic.get("passed") is False
+                and isinstance(ftool, str)
+                and ftool in tool_to_session
+                and isinstance(fargs, dict)
+                and not validate_tool_arguments(schema_by_name.get(ftool, {}).get("parameters"), fargs)
+            ):
+                await bridge.emit(status=f"Running critic follow-up ({ftool})…", icon="Wrench")
+                _, followup_obs = await execute_step(
+                    len(unique_steps) + len(observations) + 1,
+                    {
+                        "id": "critic_followup",
+                        "action": ftool,
+                        "purpose": str(parsed_critic.get("reason") or "Complete missing step found by critic.")[:180],
+                        "tool": ftool,
+                        "arguments": fargs,
+                        "input_from": [],
+                        "output_key": "critic_followup_result",
+                    },
+                )
+                observations.append(followup_obs)
+
+    _save_turn_state(
+        _TURN_SESSION_ID.get(),
+        {
+            "timestamp": datetime.now().isoformat(),
+            "user_request": user_text,
+            "attachments": _TURN_ATTACHMENTS.get(),
+            "thinking": _TURN_THINKING.get(),
+            "workplace": "hina-workplace",
+            "plan": displayed_steps,
+            "observations": observations,
+            "critic_review": critic_review,
+        },
+    )
+
     if bridge.cancelled:
         await bridge.emit(text="I stopped the remaining steps. Here is the summary of what completed.", done=False)
     await bridge.emit(status="Reviewing the results and preparing your answer…", icon="Check")
+    executed_tools = {str(obs.get("tool")) for obs in observations if obs.get("tool")}
+    uninvoked_tools = sorted(t for t in available_tools if t not in executed_tools)
     await _synthesize_and_emit(
         user_text,
         observations,
@@ -2003,6 +2261,7 @@ async def _run_planned_agent_turn(
             + (pdf_failure + " " if pdf_failure else "")
         ),
         search_retry_failure=search_retry_failure or None,
+        uninvoked_tools=uninvoked_tools,
     )
 
 
@@ -2028,6 +2287,123 @@ async def _connect_mcp_server(server_name: str, params: StdioServerParameters):
 # ---------------------------------------------------------------------------
 # 4. Main turn loop
 # ---------------------------------------------------------------------------
+
+_MULTIFILE_PROJECT_RE = re.compile(
+    r"\b(?:multi[-\s]?file|ecommerce|e-commerce|landing\s+page|full\s+project|web\s+project|"
+    r"html\s*(?:,|and)\s*css(?:\s*(?:,|and)\s*js)?|css\s*(?:,|and)\s*html|zip\s+(?:them|all|project))\b",
+    re.IGNORECASE,
+)
+
+
+def _is_multifile_project_request(user_text: str) -> bool:
+    has_create = bool(re.search(r"\b(?:make|create|build|generate|write|design)\b", user_text, re.I))
+    return has_create and bool(_MULTIFILE_PROJECT_RE.search(user_text))
+
+
+async def _run_multifile_project_turn(
+    user_text: str,
+    tool_to_session: Dict[str, ClientSession],
+) -> bool:
+    """Generate a multi-file project via Mode.CODE_FILES, save all files, test in Docker if applicable, and ZIP them."""
+    file_session = tool_to_session.get("create_file")
+    zip_session = tool_to_session.get("create_zip")
+    if not file_session or not zip_session:
+        return False
+
+    await bridge.emit(status="Designing multi-file project architecture…", icon="Brain")
+    gen = await _call_registry_async(
+        prompt=(
+            "Build a complete, production-quality multi-file project for the user's request. "
+            "Include separate files (e.g., index.html, styles.css, app.js, or Python modules + tests) "
+            "with clean relative references between them."
+        ),
+        query=user_text,
+        mode=Mode.CODE_FILES,
+        fmt=Format.TEXT,
+        max_tokens=16384,
+    )
+    files_map = parse_code_files(gen.text) if gen.ok else None
+    if not files_map:
+        return False
+
+    saved_names: List[str] = []
+    html_preview_content = ""
+    docker_files: Dict[str, str] = {}
+    for raw_name, content in list(files_map.items())[:12]:
+        safe_name = Path(raw_name.strip()).name
+        if not safe_name or not content.strip():
+            continue
+        call_id = uuid.uuid4().hex[:8]
+        await bridge.send({"tool": {"id": call_id, "name": "create_file", "state": "running", "args": {"filename": safe_name}}})
+        try:
+            res = await asyncio.wait_for(
+                file_session.call_tool("create_file", {"filename": safe_name, "content": content, "encoding": "text"}),
+                timeout=25,
+            )
+            if getattr(res, "isError", False):
+                await bridge.send({"tool": {"id": call_id, "name": "create_file", "state": "error", "summary": f"Failed to save {safe_name}"}})
+                continue
+            saved_names.append(safe_name)
+            docker_files[safe_name] = content
+            if safe_name.lower() in {"index.html", "app.html"} and not html_preview_content:
+                html_preview_content = content
+            await bridge.send({"tool": {"id": call_id, "name": "create_file", "state": "ok", "summary": f"Saved {safe_name}"}})
+        except Exception as err:
+            await bridge.send({"tool": {"id": call_id, "name": "create_file", "state": "error", "summary": str(err)[:120]}})
+
+    if not saved_names:
+        return False
+
+    if html_preview_content:
+        await bridge.emit(artifact={
+            "id": f"html-{uuid.uuid4().hex[:10]}",
+            "title": "Project Preview (index.html)",
+            "kind": "html",
+            "language": "html",
+            "content": html_preview_content,
+        })
+
+    docker_session = tool_to_session.get("docker_run_test")
+    py_files = [n for n in saved_names if n.endswith(".py")]
+    if docker_session and py_files:
+        cmd = f"python -m py_compile {' '.join(py_files)}"
+        try:
+            await asyncio.wait_for(
+                docker_session.call_tool("docker_run_test", {"command": cmd, "files": docker_files}),
+                timeout=35,
+            )
+        except Exception:
+            pass
+
+    slug = re.sub(r"[^a-z0-9]+", "-", user_text.casefold()).strip("-")[:32] or "project"
+    zip_name = f"{slug}-{datetime.now().strftime('%H%M%S')}.zip"
+    zip_id = uuid.uuid4().hex[:8]
+    await bridge.send({"tool": {"id": zip_id, "name": "create_zip", "state": "running", "args": {"filename": zip_name, "files": saved_names}}})
+    try:
+        zres = await asyncio.wait_for(
+            zip_session.call_tool("create_zip", {"filename": zip_name, "files": saved_names}),
+            timeout=25,
+        )
+        zraw = _extract_mcp_text(zres)
+        zdata = _parse_tool_payload(zraw) or {}
+        if getattr(zres, "isError", False) or not zdata.get("download_url"):
+            raise RuntimeError("ZIP creation failed.")
+        await bridge.send({"tool": {"id": zip_id, "name": "create_zip", "state": "ok", "summary": f"Bundled {len(saved_names)} files into {zip_name}"}})
+        file_bullets = "\n".join(f"- `{n}` ([Download](/api/outputs/{quote(n)}))" for n in saved_names)
+        await bridge.emit(
+            text=(
+                f"Created **{len(saved_names)} project files** and bundled them into a ZIP archive:\n\n"
+                f"- [Download {zip_name}]({zdata['download_url']})\n\n"
+                f"**Included files:**\n{file_bullets}"
+            ),
+            done=True,
+        )
+        return True
+    except Exception as err:
+        await bridge.send({"tool": {"id": zip_id, "name": "create_zip", "state": "error", "summary": str(err)[:120]}})
+        return False
+
+
 async def _run_agent_turn(user_text: str):
     print(f"\n[Frontend Query]: {user_text}")
     server_entries = _read_mcp_server_entries()
@@ -2049,7 +2425,6 @@ async def _run_agent_turn(user_text: str):
                 direct_request = (direct_server, str(context_details["topic"]).strip())
             skill = load_skill(direct_request[0], server_entries.get(direct_request[0]))
             if skill:
-                await _announce_skill_read(skill)
                 _TURN_SKILL_CONTEXT.set(render_skill_playbooks([skill], {skill.server: list(skill.required_tools)}))
             if direct_request[0] == "web-research":
                 file_query = infer_research_file_query(user_text)
@@ -2059,21 +2434,27 @@ async def _run_agent_turn(user_text: str):
             await _run_direct_mcp_turn(*direct_request, server_entries)
             return
 
-        if not _tool_request_needs_planning(user_text):
+        thinking_on = _TURN_THINKING.get()
+        attachments = _TURN_ATTACHMENTS.get()
+        has_workplace_ref = 'Active 24/7 Docker workplace' in _TURN_MEMORY_CONTEXT.get() and bool(re.search(r'\b(?:that\s+file|the\s+file|current\s+code|the\s+code|this\s+code|container|conatiner|docker|workplace|export|give\s+me\s+back)\b', user_text, re.I))
+        if not _tool_request_needs_planning(user_text) and not thinking_on and not attachments and not has_workplace_ref and not _is_multifile_project_request(user_text):
             await _run_planned_agent_turn(user_text, [], {}, {})
             return
 
-        await bridge.emit(status="Preparing a short plan…", icon="Brain")
+        await bridge.emit(status="Thinking & planning the steps…" if thinking_on else "Preparing a short plan…", icon="Brain")
         mcp_servers = load_mcp_servers()
         async with AsyncExitStack() as stack:
             configured_servers = [name for name in mcp_servers if name != "hina-ui"]
             server_names = _likely_mcp_servers(user_text, configured_servers)
+            if thinking_on or attachments or has_workplace_ref or _is_multifile_project_request(user_text):
+                for required_srv in ("file-tools", "docker-sandbox"):
+                    if required_srv in configured_servers and required_srv not in server_names:
+                        server_names.append(required_srv)
             preloaded_skills = []
             for name in server_names:
                 skill = load_skill(name, server_entries.get(name))
                 if skill:
                     preloaded_skills.append(skill)
-                    await _announce_skill_read(skill)
             connection_results = []
             for name in server_names:
                 try:
@@ -2113,6 +2494,20 @@ async def _run_agent_turn(user_text: str):
                         ),
                     })
 
+            if attachments and "docker_stage_files" in tool_to_session:
+                non_doc = [a for a in attachments if not a.lower().endswith((".pdf", ".zip", ".docx", ".xlsx", ".pptx"))]
+                if non_doc:
+                    try:
+                        await asyncio.wait_for(
+                            tool_to_session["docker_stage_files"].call_tool("docker_stage_files", {"files": non_doc}),
+                            timeout=20,
+                        )
+                    except Exception:
+                        logger.warning("Auto-staging attached files into workplace failed", exc_info=True)
+
+            if _is_multifile_project_request(user_text) and await _run_multifile_project_turn(user_text, tool_to_session):
+                return
+
             await _run_planned_agent_turn(
                 user_text,
                 tool_schemas,
@@ -2134,15 +2529,57 @@ async def _run_agent_turn(user_text: str):
             pass
 
 
-async def run_agent_turn(user_text: str, session_id: str = "") -> None:
+async def run_agent_turn(user_text: str, session_id: str = "", thinking: bool = False, attachments: Optional[List[str]] = None) -> None:
+    clean_attachments = [str(a).strip() for a in (attachments or []) if isinstance(a, str) and a.strip()][:10]
+    effective_user_text = user_text
+    if clean_attachments:
+        non_doc = [a for a in clean_attachments if not a.lower().endswith((".pdf", ".zip", ".docx", ".xlsx", ".pptx"))]
+        doc_files = [a for a in clean_attachments if a.lower().endswith((".pdf", ".zip", ".docx", ".xlsx", ".pptx"))]
+        notes = []
+        if non_doc:
+            notes.append(f"[Attached files auto-staged in 24/7 Docker workplace /workspace/: {', '.join(non_doc)}]")
+        if doc_files:
+            notes.append(f"[Attached document/archive files in outputs/: {', '.join(doc_files)}]")
+        effective_user_text = f"{user_text}\n\n" + "\n".join(notes)
     user_token = _TURN_USER_TEXT.set(user_text)
+    thinking_token = _TURN_THINKING.set(bool(thinking))
+    attach_token = _TURN_ATTACHMENTS.set(clean_attachments)
     safe_session_id = (session_id or "legacy-session")[:80]
     session_token = _TURN_SESSION_ID.set(safe_session_id)
     recent = await asyncio.to_thread(recent_turns, 8, safe_session_id)
     resolution = resolve_contextual_followup(user_text, recent)
-    request_token = _TURN_RESOLVED_REQUEST.set(str(resolution.get("request") or user_text))
+    base_req = str(resolution.get("request") or user_text)
+    if clean_attachments and base_req == user_text:
+        base_req = effective_user_text
+    elif clean_attachments:
+        base_req = f"{base_req}\n[Attached files: {', '.join(clean_attachments)}]"
+    request_token = _TURN_RESOLVED_REQUEST.set(base_req)
     context_token = _TURN_CONTEXT_DETAILS.set(resolution.get("context") if isinstance(resolution.get("context"), dict) else {})
-    memory_token = _TURN_MEMORY_CONTEXT.set(await asyncio.to_thread(format_context, user_text, safe_session_id))
+    prior_state = await asyncio.to_thread(_load_turn_state, safe_session_id)
+    workplace_note = ""
+    if prior_state:
+        prior_files = list(dict.fromkeys([
+            *(prior_state.get("attachments") or []),
+            *[
+                f for obs in (prior_state.get("observations") or [])
+                if isinstance(obs, dict)
+                for f in (obs.get("staged_files") or [])
+            ],
+        ]))
+        prior_tools = [str(obs.get("tool")) for obs in (prior_state.get("observations") or []) if isinstance(obs, dict) and obs.get("tool")]
+        if prior_files or any(t.startswith("docker_") for t in prior_tools):
+            workplace_note = (
+                f"Active 24/7 Docker workplace: container={prior_state.get('workplace', 'hina-workplace')}, "
+                f"known_files={prior_files[:10]}, recent_tools={prior_tools[-6:]}. "
+                "Use docker_session_exec / docker_export_file to access or export these files."
+            )
+    mem_text = await asyncio.to_thread(format_context, user_text, safe_session_id)
+    if workplace_note:
+        mem_text = f"{workplace_note}\n\n{mem_text}".strip()
+        if not clean_attachments and re.search(r"\b(?:that\s+file|the\s+file|from\s+(?:container|conatiner|docker|workplace)|give\s+me\s+back)\b", user_text, re.I):
+            base_req = f"{base_req}\n[{workplace_note}]"
+            _TURN_RESOLVED_REQUEST.set(base_req)
+    memory_token = _TURN_MEMORY_CONTEXT.set(mem_text)
     skill_token = _TURN_SKILL_CONTEXT.set("")
     try:
         if resolution.get("matched") and resolution.get("status"):
@@ -2155,10 +2592,24 @@ async def run_agent_turn(user_text: str, session_id: str = "") -> None:
         _TURN_RESOLVED_REQUEST.reset(request_token)
         _TURN_SESSION_ID.reset(session_token)
         _TURN_USER_TEXT.reset(user_token)
+        _TURN_THINKING.reset(thinking_token)
+        _TURN_ATTACHMENTS.reset(attach_token)
 
 
 def _has_any_provider_key() -> bool:
     return any(bool(pool.current()) for pool in ai_caller.keypools.values())
+
+
+def _boot_workplace_container() -> None:
+    try:
+        from docker_mcp import _ensure_session_container  # noqa: E402
+        ok, name, state = _ensure_session_container("default")
+        if ok:
+            logger.info("24/7 Docker workplace '%s' ready (%s).", name, state)
+        else:
+            logger.warning("24/7 Docker workplace not started: %s", state)
+    except Exception as exc:
+        logger.warning("Could not initialize 24/7 Docker workplace: %s", exc)
 
 
 def main() -> None:
@@ -2167,6 +2618,7 @@ def main() -> None:
             "No provider credentials found. Configure Groq, Gemini, SambaNova, "
             "Cerebras, or Copilot keys in the environment or .env file."
         )
+    _boot_workplace_container()
     asyncio.run(bridge.serve(
         run_agent_turn,
         music_control=handle_music_control,

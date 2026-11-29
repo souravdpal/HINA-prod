@@ -177,20 +177,41 @@ def search_memories(query: str, limit: int = 5) -> list[dict[str, Any]]:
             return []
 
 
+def recent_memories(limit: int = 5) -> list[dict[str, Any]]:
+    with _connect() as db:
+        rows = db.execute(
+            "SELECT id,content,tags,created_at FROM memories ORDER BY id DESC LIMIT ?",
+            (max(1, min(10, limit)),),
+        ).fetchall()
+    return [_with_date(dict(row)) for row in rows]
+
+
 def format_context(query: str, session_id: str | None = None) -> str:
     recent = recent_turns(2, session_id=session_id)
-    relevant = search_history(query, 3, session_id=session_id) if len(_terms(query)) >= 2 else []
+    # Search across ALL sessions so new chats recall prior-session facts.
+    relevant = search_history(query, 3, session_id=None) if len(_terms(query)) >= 2 else []
     recent_ids = {int(row["id"]) for row in recent}
-    relevant = [row for row in relevant if int(row["id"]) not in recent_ids and row["score"] >= 0.28]
+    relevant = [row for row in relevant if int(row["id"]) not in recent_ids and row["score"] >= 0.25]
+
+    matched_memories = search_memories(query, 4) if _terms(query) else []
+    if not matched_memories:
+        matched_memories = recent_memories(4)
+
     chunks = []
+    if matched_memories:
+        lines = ["Saved user memories (cross-session):"]
+        for row in matched_memories[:4]:
+            tag_str = f" [{row['tags']}]" if row.get("tags") else ""
+            lines.append(f"- ({row['date']}){tag_str} {row['content'][:260]}")
+        chunks.append("\n".join(lines))
     if recent:
         lines = ["Recent conversations (newest two):"]
         for row in recent:
             lines.append(f"Date: {row['date']}\nUser: {row['user_text'][:260]}\nHina: {row['assistant_text'][:300]}")
         chunks.append("\n".join(lines))
     if relevant:
-        lines = ["Relevant older conversations (retrieved by keyword and fuzzy match):"]
+        lines = ["Relevant older conversations (cross-session):"]
         for row in relevant[:2]:
             lines.append(f"Date: {row['date']}\nUser: {row['user_text'][:240]}\nHina: {row['assistant_text'][:260]}")
         chunks.append("\n".join(lines))
-    return "\n\n".join(chunks)[:1_800]
+    return "\n\n".join(chunks)[:2_200]

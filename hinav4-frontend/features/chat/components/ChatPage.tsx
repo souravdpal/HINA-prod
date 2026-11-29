@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState, type CSSProperties, type PointerEvent, type KeyboardEvent } from "react";
-import { Bot, Eraser, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings2, Sparkles, Wifi, WifiOff, X } from "lucide-react";
+import Link from "next/link";
+import { Bot, Cloud, Eraser, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings2, Sparkles, Wifi, WifiOff, X } from "lucide-react";
 import { CanvasProvider, useCanvas } from "../canvas-context";
 import { ConfigProvider, useModelConfig } from "../config-context";
 import { useChat } from "../hooks/useChat";
@@ -42,6 +43,7 @@ function Shell() {
   const [sidebarPreferencesLoaded, setSidebarPreferencesLoaded] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState("");
+  const [historyLimit, setHistoryLimit] = useState(2);
   const { phase, connection, messages } = chat.state;
 
   useEffect(() => {
@@ -96,13 +98,15 @@ function Shell() {
     setMobileSidebarOpen(false);
   };
 
-  const submit = (text: string) => {
+  const submit = (text: string, thinking = false, attachments: string[] = []) => {
     if (text === "/clear") { startNewChat(); return true; }
     if (text === "/config") { setMaker(true); return true; }
-    return chat.send(text, history.activeId);
+    return chat.send(text, history.activeId, thinking, attachments);
   };
 
-  const visibleHistory = history.items.filter((item) => item.title.toLowerCase().includes(historySearch.trim().toLowerCase()));
+  const filteredHistory = history.items.filter((item) => item.title.toLowerCase().includes(historySearch.trim().toLowerCase()));
+  const visibleHistory = historySearch.trim() ? filteredHistory : filteredHistory.slice(0, historyLimit);
+  const hasMoreHistory = !historySearch.trim() && filteredHistory.length > visibleHistory.length;
   const isReady = connection === "open" && chat.state.agentCount !== null && chat.state.agentCount > 0;
   const modelStatusLabel = connection === "connecting"
     ? "Connecting…"
@@ -155,11 +159,26 @@ function Shell() {
             </button>
           </span>
         </div>
-        <button type="button" className="sidebar-new" onClick={startNewChat} title="New chat">
-          <Plus size={17} aria-hidden />
-          <span>New chat</span>
-        </button>
-        <div className="sidebar-scroll-area">
+        <div className="sidebar-primary-actions">
+          <button type="button" className="sidebar-new" onClick={startNewChat} title="New chat">
+            <Plus size={17} aria-hidden />
+            <span>New chat</span>
+          </button>
+          <Link href="/cloud" className="sidebar-cloud" title="Open Hina Cloud (Artifacts & Files)">
+            <Cloud size={17} aria-hidden />
+            <span>Cloud</span>
+          </Link>
+        </div>
+        <div
+          className="sidebar-scroll-area"
+          onScroll={(event) => {
+            if (!hasMoreHistory) return;
+            const el = event.currentTarget;
+            if (el.scrollTop + el.clientHeight >= el.scrollHeight - 24) {
+              setHistoryLimit((n) => n + 4);
+            }
+          }}
+        >
           {history.items.length > 0 && (
             <section className="chat-history" aria-label="Recent chats">
               <div className="sidebar-section-heading">
@@ -173,7 +192,17 @@ function Shell() {
                   {historySearch && <button type="button" aria-label="Clear chat search" onClick={() => setHistorySearch("")}><X size={12} aria-hidden /></button>}
                 </div>
               )}
-              <div className="chat-history-list">
+              <div
+                className="chat-history-list"
+                data-expanded={historyLimit > 2 || Boolean(historySearch.trim())}
+                onScroll={(event) => {
+                  if (!hasMoreHistory) return;
+                  const el = event.currentTarget;
+                  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 12) {
+                    setHistoryLimit((n) => n + 4);
+                  }
+                }}
+              >
                 {visibleHistory.map((item) => (
                   <button
                     type="button"
@@ -190,6 +219,15 @@ function Shell() {
                 ))}
                 {visibleHistory.length === 0 && <p className="sidebar-history-empty">No chats match that search.</p>}
               </div>
+              {hasMoreHistory && (
+                <button
+                  type="button"
+                  className="sidebar-history-more"
+                  onClick={() => setHistoryLimit((n) => n + 4)}
+                >
+                  Show {Math.min(4, filteredHistory.length - visibleHistory.length)} more ({filteredHistory.length - visibleHistory.length} older)
+                </button>
+              )}
             </section>
           )}
           <MusicRecommendations
@@ -232,6 +270,7 @@ function Shell() {
             {connection === "open" && chat.state.agentCount === 0 && <span className="conn-note">Start the Python model host</span>}
           </div>
           <span className="spacer" />
+          <Link href="/cloud" className="top-cloud-link" aria-label="Hina Cloud" title="Hina Cloud (Artifacts & Files)"><Cloud size={16} /><span>Cloud</span></Link>
           <button type="button" onClick={startNewChat} aria-label="Clear chat" title="Clear chat"><Eraser size={17} /></button>
           <button type="button" onClick={() => setMaker((v) => !v)} aria-label="Customize Hina" title="Customize Hina"><Settings2 size={17} /></button>
         </header>

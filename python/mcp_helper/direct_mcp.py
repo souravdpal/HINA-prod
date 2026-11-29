@@ -6,6 +6,7 @@ DIRECT_MCP_MODES = {
     "music": "music",
     "image-search": "images",
     "youtube": "youtube",
+    "pinterest": "pinterest",
 }
 _DIRECT_MENTION_RE = re.compile(r"^\s*@([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\s+(.*))?\s*$", re.DOTALL)
 _IMAGE_NOUN_RE = re.compile(r"\b(?:images?|pics?|pictures?|photos?|photographs?)\b", re.IGNORECASE)
@@ -148,6 +149,9 @@ def resolve_direct_mcp_call(
 
     if server_name == "youtube" and DIRECT_MCP_MODES[server_name] == "youtube":
         return "yt_finder", {"query": query}
+
+    if server_name == "pinterest" and DIRECT_MCP_MODES[server_name] == "pinterest":
+        return "search_pinterest", {"query": query, "max_results": 50}
 
     if server_name == "music" and DIRECT_MCP_MODES[server_name] == "music":
         command = query.strip()

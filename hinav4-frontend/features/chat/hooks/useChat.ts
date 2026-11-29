@@ -52,11 +52,11 @@ export function useChat(config: ModelConfig) {
     return () => clearTimeout(t);
   }, [state.phase, state.messages, config.protocol.stallMs]);
 
-  const send = useCallback((text: string, sessionId?: string) => {
+  const send = useCallback((text: string, sessionId?: string, thinking = false, attachments: string[] = []) => {
     const s = stateRef.current;
     if (s.phase !== "idle" || s.connection !== "open" || s.agentCount === 0 || !sock.current) return false;
     const id = uid();
-    if (!sock.current.send({ type: "user_message", id, text, sessionId })) return false;
+    if (!sock.current.send({ type: "user_message", id, text, sessionId, thinking, attachments } as Parameters<ChatSocket["send"]>[0])) return false;
     dispatch({ type: "send", id, text });
     return true;
   }, []);

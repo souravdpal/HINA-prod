@@ -357,6 +357,8 @@ class UIBridge:
                         handler,
                         str(msg.get("text", "")),
                         str(msg.get("sessionId") or "")[:80],
+                        bool(msg.get("thinking")),
+                        list(msg.get("attachments") or []) if isinstance(msg.get("attachments"), list) else [],
                     )
                 )
             elif kind == "cancel" and current and not current.done():
@@ -380,20 +382,21 @@ class UIBridge:
             elif kind == "music_state" and music_state:
                 await music_state(msg)
 
-    async def _turn(self, handler: Callable[..., Awaitable[Any]], text: str, session_id: str = "") -> None:
+    async def _turn(self, handler: Callable[..., Awaitable[Any]], text: str, session_id: str = "", thinking: bool = False, attachments: list[str] | None = None) -> None:
         try:
+            kwargs: dict[str, Any] = {}
             try:
                 signature = inspect.signature(handler)
-                accepts_session = "session_id" in signature.parameters or any(
-                    parameter.kind == inspect.Parameter.VAR_KEYWORD
-                    for parameter in signature.parameters.values()
-                )
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
+                if has_varkw or "session_id" in signature.parameters:
+                    kwargs["session_id"] = session_id
+                if has_varkw or "thinking" in signature.parameters:
+                    kwargs["thinking"] = thinking
+                if has_varkw or "attachments" in signature.parameters:
+                    kwargs["attachments"] = attachments or []
             except (TypeError, ValueError):
-                accepts_session = False
-            if accepts_session:
-                await handler(text, session_id=session_id)
-            else:
-                await handler(text)
+                pass
+            await handler(text, **kwargs)
         except asyncio.CancelledError:
             pass
         except Exception as e:

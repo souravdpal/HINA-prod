@@ -43,7 +43,12 @@ export function expandUnified(f: Obj, doneKey: string): ServerEvent[] {
     if (url) out.push({ type: "image", url, alt: str(im.alt), caption: str(im.caption) });
   }
 
-  const links = list(f.links).filter((l) => str(l.url)).map((l) => ({ url: String(l.url), title: str(l.title), description: str(l.description) }));
+  const links = list(f.links)
+    .filter((l) => {
+      const url = str(l.url);
+      return Boolean(url && !url.startsWith("/api/outputs/"));
+    })
+    .map((l) => ({ url: String(l.url), title: str(l.title), description: str(l.description) }));
   if (links.length) out.push({ type: "links", items: links });
 
   const art = obj(f.artifact);

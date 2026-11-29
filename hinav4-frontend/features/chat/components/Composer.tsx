@@ -1,13 +1,13 @@
 "use client";
 import { useRef, useState, type KeyboardEvent } from "react";
-import { ChevronRight, FileUp, Image as ImageIcon, Music2, Search, Send, Server, Square } from "lucide-react";
+import { Brain, ChevronRight, FileText, FileUp, Image as ImageIcon, Music2, Search, Send, Server, Square, X } from "lucide-react";
 import type { Connection, Phase } from "../state";
 import type { McpServerOption } from "../hooks/useMcpCatalog";
 
 interface Props {
   phase: Phase; connection: Connection; agentCount: number | null;
   servers: McpServerOption[]; catalogLoading: boolean; catalogError: string;
-  onSubmit: (text: string) => boolean; onStop: () => void;
+  onSubmit: (text: string, thinking?: boolean, attachments?: string[]) => boolean; onStop: () => void;
 }
 
 function getMention(text: string, cursor: number) {
@@ -27,6 +27,8 @@ export function Composer({ phase, connection, agentCount, servers, catalogLoadin
   const [activeServerIndex, setActiveServerIndex] = useState(0);
   const [dismissedMention, setDismissedMention] = useState<string | null>(null);
   const [fileStatus, setFileStatus] = useState("");
+  const [thinking, setThinking] = useState(false);
+  const [attachments, setAttachments] = useState<string[]>([]);
   const ta = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const locked = phase !== "idle";
@@ -40,9 +42,14 @@ export function Composer({ phase, connection, agentCount, servers, catalogLoadin
   const selectedServerIndex = Math.min(activeServerIndex, Math.max(0, selectableServers.length - 1));
 
   const submit = () => {
-    const t = text.trim();
+    const t = text.trim() || (attachments.length ? `Work with the attached file${attachments.length > 1 ? "s" : ""}.` : "");
     if (!t || locked) return;
-    if (onSubmit(t)) { setText(""); setFileStatus(""); if (ta.current) ta.current.style.height = "auto"; }
+    if (onSubmit(t, thinking, attachments)) {
+      setText("");
+      setFileStatus("");
+      setAttachments([]);
+      if (ta.current) ta.current.style.height = "auto";
+    }
   };
 
   const chooseServer = (server: McpServerOption) => {
@@ -59,22 +66,20 @@ export function Composer({ phase, connection, agentCount, servers, catalogLoadin
     });
   };
 
-  const uploadPdf = async (file?: File) => {
+  const uploadFile = async (file?: File) => {
     if (!file) return;
-    setFileStatus("Uploading PDF…");
+    setFileStatus(`Uploading ${file.name}…`);
     const form = new FormData();
     form.set("file", file);
     try {
       const response = await fetch("/api/uploads", { method: "POST", body: form });
       const result = await response.json() as { filename?: string; error?: string };
-      if (!response.ok || !result.filename) throw new Error(result.error || "Could not upload PDF.");
-      const prompt = `Read and summarize the uploaded PDF ${result.filename}`;
-      setText(prompt);
-      setCaretPosition(prompt.length);
-      setFileStatus(`PDF ready: ${result.filename}`);
-      requestAnimationFrame(() => { ta.current?.focus(); ta.current?.setSelectionRange(prompt.length, prompt.length); });
+      if (!response.ok || !result.filename) throw new Error(result.error || "Could not upload file.");
+      setAttachments((prev) => (prev.includes(result.filename!) ? prev : [...prev, result.filename!]));
+      setFileStatus(`Attached: ${result.filename}`);
+      requestAnimationFrame(() => { ta.current?.focus(); });
     } catch (error) {
-      setFileStatus(error instanceof Error ? error.message : "Could not upload PDF.");
+      setFileStatus(error instanceof Error ? error.message : "Could not upload file.");
     }
   };
 
@@ -118,6 +123,19 @@ export function Composer({ phase, connection, agentCount, servers, catalogLoadin
   return (
     <div className="composer">
       <div className="col">
+        {attachments.length > 0 && (
+          <div className="composer-attachments">
+            {attachments.map((name) => (
+              <span key={name} className="composer-attachment-chip">
+                <FileText size={13} />
+                <span>{name}</span>
+                <button type="button" onClick={() => setAttachments((prev) => prev.filter((item) => item !== name))} aria-label={`Remove ${name}`}>
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="composer-box" data-locked={locked}>
           {showPicker && (
             <div className="mcp-picker" id="mcp-server-options" role="listbox" aria-label="MCP servers">
@@ -183,11 +201,31 @@ export function Composer({ phase, connection, agentCount, servers, catalogLoadin
             onKeyUp={(e) => setCaretPosition(e.currentTarget.selectionStart)}
             onKeyDown={handleKeyDown}
           />
-          <input ref={fileInput} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { void uploadPdf(event.currentTarget.files?.[0]); event.currentTarget.value = ""; }} />
-          {!locked && <button type="button" className="btn-upload" onClick={() => fileInput.current?.click()} aria-label="Upload PDF" title="Upload PDF"><FileUp size={16} /></button>}
+          <input
+            ref={fileInput}
+            type="file"
+            accept=".pdf,.md,.txt,.csv,.json,.py,.js,.jsx,.ts,.tsx,.html,.htm,.css,.sh,.go,.rs,.c,.cpp,.h,.java,.sql,.yaml,.yml,.xml,.docx,.xlsx,.pptx,.zip"
+            hidden
+            onChange={(event) => { void uploadFile(event.currentTarget.files?.[0]); event.currentTarget.value = ""; }}
+          />
+          {!locked && (
+            <button
+              type="button"
+              className="btn-think"
+              data-active={thinking}
+              aria-pressed={thinking}
+              onClick={() => setThinking((v) => !v)}
+              aria-label="Toggle Thinking mode"
+              title="Thinking mode: PRO models, full agentic planning & automatic Docker code testing"
+            >
+              <Brain size={16} />
+              <span>Think</span>
+            </button>
+          )}
+          {!locked && <button type="button" className="btn-upload" onClick={() => fileInput.current?.click()} aria-label="Upload file" title="Upload code, markdown, PDF, Office, or ZIP"><FileUp size={16} /></button>}
           {locked
             ? <button type="button" className="btn-stop" onClick={onStop} aria-label="Stop"><Square size={15} fill="currentColor" /></button>
-            : <button type="button" className="btn-send" onClick={submit} disabled={!text.trim() || connection !== "open" || agentCount === 0} aria-label="Send" title={connection !== "open" ? "Waiting for Hina to reconnect" : agentCount === 0 ? "Waiting for the model host" : "Send message"}><Send size={16} /></button>}
+            : <button type="button" className="btn-send" onClick={submit} disabled={(!text.trim() && attachments.length === 0) || connection !== "open" || agentCount === 0} aria-label="Send" title={connection !== "open" ? "Waiting for Hina to reconnect" : agentCount === 0 ? "Waiting for the model host" : "Send message"}><Send size={16} /></button>}
         </div>
         <p className="hint" data-warn={phase === "stalled"}>{fileStatus || hint}</p>
       </div>

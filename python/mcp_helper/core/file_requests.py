@@ -6,12 +6,12 @@ from direct_mcp import infer_research_file_query as _infer_research_file_query
 
 _FILE_VERB = r"(?:makes?|creates?|writes?|saves?|puts?|generates?|exports?)"
 FILE_TOOL_REQUEST_RE = re.compile(
-    r"\b(?:pdf|zip|archive|file|spreadsheet|document|html|webpage|website|slide deck|presentation|downloadable|"
-    r"\w+\.(?:pdf|zip|html?|md|txt|csv|json|docx?|xlsx?|pptx?|png|jpe?g|svg|py|js|ts|tsx|xml|yaml|yml|sql))\b",
+    r"\b(?:pdf|zip|archive|file|spreadsheet|document|markdown|notes?|exam|quiz|worksheet|study\s+guide|html|webpage|website|slide deck|presentation|downloadable|"
+    r"\w+\.(?:pdf|zip|html?|md|txt|csv|json|docx?|xlsx?|pptx?|png|jpe?g|svg|py|js|jsx|ts|tsx|css|sh|bash|zsh|go|rs|c|cpp|h|java|rb|php|xml|yaml|yml|toml|ini|sql|log))\b",
     re.I,
 )
 FILE_ACTION_RE = re.compile(
-    r"\b(?:create|make|write|save|generate|export|read|open|extract|summari[sz]e|package|convert|build|design)\b",
+    r"\b(?:create|make|write|save|generate|export|read|open|extract|summari[sz]e|package|convert|build|design|inspect|debug|fix|review|analy[sz]e|check|work)\b",
     re.I,
 )
 
@@ -105,7 +105,7 @@ def requested_ext(user_text: str) -> str:
     match = re.search(r"\.(md|txt)\b", user_text or "", re.I)
     if match:
         return "." + match.group(1).lower()
-    return ".md" if re.search(r"\b(?:markdown|notes)\b", user_text or "", re.I) else ".txt"
+    return ".md" if re.search(r"\b(?:markdown|notes?)\b", user_text or "", re.I) else ".txt"
 
 
 def requested_filename(user_text: str) -> str | None:

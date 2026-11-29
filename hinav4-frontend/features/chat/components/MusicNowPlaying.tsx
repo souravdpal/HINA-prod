@@ -420,7 +420,7 @@ export function MusicNowPlaying({ playback, disabled, pending, controlError, onC
     if (!playerReady || !player) return;
     if (!active) {
       if (lastCommand.current !== null || lastVideoId.current !== null) {
-        player.stopVideo();
+        if (typeof player.stopVideo === "function") player.stopVideo();
       }
       lastCommand.current = null;
       lastVideoId.current = null;
@@ -466,13 +466,13 @@ export function MusicNowPlaying({ playback, disabled, pending, controlError, onC
     if (wasPausedOnRefresh) {
       latestState.current = "paused";
       setPlayerState("paused");
-      player.cueVideoById({ videoId: active.videoId, startSeconds: Math.floor(startSeconds) });
+      if (typeof player.cueVideoById === "function") player.cueVideoById({ videoId: active.videoId, startSeconds: Math.floor(startSeconds) });
       hasHydratedTrack.current = true;
       publishState("paused", player, { forceTime: startSeconds });
     } else {
       latestState.current = "loading";
       setPlayerState("loading");
-      player.loadVideoById({ videoId: active.videoId, startSeconds: Math.floor(startSeconds) });
+      if (typeof player.loadVideoById === "function") player.loadVideoById({ videoId: active.videoId, startSeconds: Math.floor(startSeconds) });
     }
   }, [effectivePlayback, playerReady, publishState]);
 
@@ -485,13 +485,14 @@ export function MusicNowPlaying({ playback, disabled, pending, controlError, onC
       const player = playerRef.current;
       const active = playbackRef.current;
       if (!player || !active || stopIntent.current) return;
+      if (typeof player.getPlayerState !== "function") return;
 
       const ytCode = player.getPlayerState();
       const isSettled = ytCode === 1 || ytCode === 2 || ytCode === 3;
       if (!isSettled && !hasHydratedTrack.current) return;
 
-      const current = Number(player.getCurrentTime());
-      const total = Number(player.getDuration()) || 0;
+      const current = typeof player.getCurrentTime === "function" ? Number(player.getCurrentTime()) : positionRef.current;
+      const total = typeof player.getDuration === "function" ? (Number(player.getDuration()) || 0) : 0;
       if (total > 0) {
         setDuration((value) => (value === null || Math.abs(value - total) > 0.5 ? total : value));
       }
@@ -533,24 +534,25 @@ export function MusicNowPlaying({ playback, disabled, pending, controlError, onC
 
   const seek = (target: number) => {
     const player = playerRef.current;
-    if (!player) return;
+    if (!player || typeof player.seekTo !== "function") return;
     player.seekTo(target, true);
     positionRef.current = target;
     setPosition(target);
-    publishState(playerStateName(player.getPlayerState(), latestState.current), player, { forceTime: target });
+    const ytCode = typeof player.getPlayerState === "function" ? player.getPlayerState() : -1;
+    publishState(playerStateName(ytCode, latestState.current), player, { forceTime: target });
   };
 
   const togglePlayback = () => {
     const player = playerRef.current;
     if (!player) return;
     if (playerState === "playing") {
-      player.pauseVideo();
+      if (typeof player.pauseVideo === "function") player.pauseVideo();
       latestState.current = "paused";
       setPlayerState("paused");
       publishState("paused", player);
     } else {
       stopIntent.current = false;
-      player.playVideo();
+      if (typeof player.playVideo === "function") player.playVideo();
     }
   };
 

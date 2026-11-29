@@ -530,7 +530,7 @@ export function MusicRecommendations({
             <div ref={sentinelRef} className="sidebar-music-sentinel" aria-hidden={!isLoadingMore}>
               {isLoadingMore && (
                 <p className="sidebar-music-status">
-                  <Loader2 size={11} className="spin" aria-hidden /> Loading more tracks…
+ clea                 <Loader2 size={11} className="spin" aria-hidden /> Loading more tracks…
                 </p>
               )}
             </div>
