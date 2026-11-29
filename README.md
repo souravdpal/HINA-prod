@@ -38,6 +38,7 @@ installed on the system first.
 | --- | --- |
 | `./hina.sh` or `./hina.sh help` | Show all available commands. |
 | `./hina.sh start` | Install missing dependencies and start Hina locally. |
+| `./hina.sh start-agent` | Start only the Python model host when the gateway is already running. |
 | `./hina.sh stop` | Stop services managed by the launcher. |
 | `./hina.sh restart` | Restart Hina in its current local or exposed mode. |
 | `./hina.sh status` | Show app, model host, gateway, proxy, and tunnel status. |
@@ -59,12 +60,16 @@ the private link. Share it only with people you trust, and run
 | --- | --- | --- |
 | Web app | [`hinav4-frontend/`](./hinav4-frontend/) | `http://localhost:3000` |
 | WebSocket gateway | [`server/gateway.mjs`](./server/gateway.mjs) | `127.0.0.1:8787` |
+| Private tunnel proxy | [`server/expose-proxy.mjs`](./server/expose-proxy.mjs) | `127.0.0.1:8080` |
 | Python model host | [`python/mcp_helper/model_host.py`](./python/mcp_helper/model_host.py) | Connects to the local gateway |
 | MCP configuration | [`python/mcp_helper/mcp_servers.json`](./python/mcp_helper/mcp_servers.json) | Local configuration |
 
 The web and gateway ports can be changed with `HINA_WEB_PORT` and
-`HINA_GATEWAY_PORT`. The gateway binds to loopback by default. Do not expose it
-directly to an untrusted network; use the launcher's `expose` command instead.
+`HINA_GATEWAY_PORT`. The proxy uses `HINA_PROXY_PORT` or defaults to 8080. For
+automatic tunnels, the launcher selects a nearby free port if 8080 is occupied.
+For a named tunnel, set `HINA_PROXY_PORT` to the port configured in its route.
+The gateway binds to loopback by default. Do not expose it directly to an
+untrusted network; use the launcher's `expose` command instead.
 
 ## Configuration
 

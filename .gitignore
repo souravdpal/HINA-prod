@@ -60,6 +60,7 @@ Thumbs.db
 *~
 
 # hina.sh runtime files
+/.hina-run/
 .hina-app.pid
 .hina-model-host.pid
 .hina-app.log

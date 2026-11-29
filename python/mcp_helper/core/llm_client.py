@@ -24,10 +24,10 @@ to dispatch to and in which request format.
 Modes
 -----
     Mode.COMPLEX      -> PRO tier only (hardest reasoning tasks)
+    Mode.SUMMARIZER   -> LOW tier first, falls back to MID
     Mode.CODE /
     Mode.CODE_FILES   -> MID tier first, falls back to PRO
     Mode.AGENT        -> MID tier first, falls back to PRO
-    Mode.SUMMARIZER   -> LOW tier first, falls back to MID
     Mode.HUMAN        -> LOW tier only  (fast, human chat-style replies)
     Mode.COMMAND      -> LOW tier only  (MCP/tool JSON formatting, groq/flash-lite style)
 
@@ -139,8 +139,6 @@ class ModelRegistry:
 
     MODELS: dict[tuple[str, str], ModelSpec] = {}
 
-    # Groq's speech and Prompt Guard models remain in the provider catalog,
-    # but do not receive ordinary conversation or synthesis requests.
     GROQ_SPECIAL = {
         "canopylabs/orpheus-arabic-saudi",
         "canopylabs/orpheus-v1-english",
@@ -727,7 +725,6 @@ class AICaller:
         if not normalized_tools:
             normalized_tool_choice = None
         elif normalized_tool_choice == "none":
-            # Never send tool_choice="none" alongside active tool definitions.
             normalized_tool_choice = "auto"
 
         candidates = ModelRegistry.candidates(mode)
@@ -740,7 +737,7 @@ class AICaller:
         effective_budget = max(self.max_call_seconds, 75) if mode in (Mode.CODE, Mode.CODE_FILES) else self.max_call_seconds
         deadline = time.monotonic() + effective_budget
         prompt_chars = len(system_prompt) + len(user_content)
-        logger.debug('AI call mode=%s est_tokens=%d', mode.value, prompt_chars // 4)
+        logger.debug("AI call mode=%s est_tokens=%d", mode.value, prompt_chars // 4)
         self._http_local.deadline = deadline
         self._http_local.request_timeout = max(self.request_timeout, 30) if mode in (Mode.CODE, Mode.CODE_FILES) else self.request_timeout
 
@@ -809,8 +806,13 @@ class AICaller:
                 new_cap = max(1000, prompt_chars - 200)
                 self._model_max_chars[(spec.provider, spec.id)] = min(prev_cap, new_cap) if prev_cap else new_cap
             elif outcome.get("status") == "billing_error" or status_code == 402:
-                self._disabled_providers.add(spec.provider)
-                logger.warning("Disabling provider '%s' for this process due to billing/quota error (HTTP 402).", spec.provider)
+                pool.cool(key, 120.0)
+                self.cooldowns.mark(model_key, 120.0)
+                logger.warning(
+                    "Billing/quota error (HTTP 402) on %s:%s; cooling down and falling back.",
+                    spec.provider,
+                    spec.id,
+                )
             elif status_code == 400 and ("tool_use_failed" in detail or "tool choice" in detail or "tool_choice" in detail):
                 self.cooldowns.mark(model_key, 120.0)
             invalid_model = status_code == 404 or (
@@ -916,8 +918,6 @@ class AICaller:
                         return self._finalize(retry_outcome, mode, spec, attempts)
                     if retry_outcome["status"] in {"rate_limited", "auth_error"}:
                         tried_keys[spec.provider].add(fingerprint)
-                # A model error (for example, an unsupported model ID) should
-                # fall through to the next model without burning every key.
                 break
 
         detail = f" ({last_failure_reason})" if last_failure_reason else ""
@@ -964,7 +964,6 @@ class AICaller:
         max_tokens: Optional[int],
         call_model,
     ) -> dict:
-        """Append bounded provider continuations, then validate the stitched result."""
         outcome = first_outcome
         text = str(outcome.get("text") or outcome.get("raw_text") or "")
         reason = outcome.get("finish_reason")
@@ -1284,7 +1283,6 @@ class AICaller:
         user_msg = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") != "system")
         try:
             proxy = self._provider_proxies("gemini").get("https") or self._provider_proxies("gemini").get("http")
-            # Enforce >= 15s deadline across all Gemini/Gemma calls (Google API rejects < 10s).
             timeout_seconds = max(self.GEMINI_MIN_TIMEOUT_SECONDS, self._effective_timeout())
             timeout_ms = max(15000, int(timeout_seconds * 1000))
 
@@ -1299,7 +1297,7 @@ class AICaller:
                     )
                 return genai.Client(api_key=key, http_options=options)
 
-            client = self._cached_sdk_client("gemini", key, make_client, variant=str(timeout_ms))
+            client = self._cached_sdk_client("gemini", key, make_client, variant=proxy or "")
             use_json_mime = format == Format.JSON and spec.supports_json_mode
             config_kwargs: dict[str, Any] = {
                 "system_instruction": system_msg or None,
@@ -1365,7 +1363,7 @@ class AICaller:
                 from cerebras.cloud.sdk import DefaultHttpxClient
                 return Cerebras(api_key=key, max_retries=0, http_client=DefaultHttpxClient(proxy=proxy))
 
-            client = self._cached_sdk_client("cerebras", key, make_client)
+            client = self._cached_sdk_client("cerebras", key, make_client, variant=proxy or "")
             request = {
                 "model": spec.id,
                 "messages": messages,
@@ -1408,6 +1406,7 @@ class AICaller:
             f"{message.get('role', 'user').upper()}: {message.get('content', '')}"
             for message in messages
         )
+
         async def run_request() -> str:
             client = CopilotClient(mode="empty")
             try:

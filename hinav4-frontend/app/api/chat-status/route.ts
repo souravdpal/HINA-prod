@@ -5,9 +5,10 @@ export async function GET() {
   const socketUrl = process.env.NEXT_PUBLIC_CHAT_WS_URL ?? "ws://127.0.0.1:8787";
   try {
     const gatewayUrl = new URL(socketUrl);
-    gatewayUrl.protocol = gatewayUrl.protocol === "wss:" ? "https:" : "http:";
     if (process.env.HINA_GATEWAY_HOST) gatewayUrl.hostname = process.env.HINA_GATEWAY_HOST;
     if (process.env.HINA_GATEWAY_PORT) gatewayUrl.port = process.env.HINA_GATEWAY_PORT;
+    const isLoopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(gatewayUrl.hostname);
+    gatewayUrl.protocol = !isLoopback && gatewayUrl.protocol === "wss:" ? "https:" : "http:";
     gatewayUrl.pathname = "/health";
     gatewayUrl.search = "";
     gatewayUrl.hash = "";

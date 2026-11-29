@@ -170,7 +170,15 @@ def _observation_assets(observations: List[Dict[str, Any]]) -> Tuple[List[Dict[s
             continue
         links.extend(observation.get("links", []))
         images.extend(observation.get("images", []))
-    image_limit = 60 if any(item.get("tool") == "search_pinterest" for item in observations) else (20 if any(item.get("tool") == "search_images" for item in observations) else 4)
+    image_search_count = sum(
+        1 for item in observations
+        if not item.get("ignored") and item.get("tool") == "search_images" and item.get("ok")
+    )
+    image_limit = (
+        60
+        if any(item.get("tool") == "search_pinterest" for item in observations)
+        else (min(60, 20 * max(1, image_search_count)) if image_search_count else 4)
+    )
     return _normalize_links(links), _normalize_images(images, image_limit)
 
 def _synthesis_prompt() -> str:

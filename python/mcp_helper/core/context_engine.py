@@ -26,6 +26,13 @@ _TASK_CONTINUATION_RE = re.compile(
     r"continue\s+(?:it|that|this)|complete\s+(?:it|that|this))\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
+_FILE_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:"
+    r"(?:what(?:'s|\s+is)\s+(?:in|inside)\s+(?:the\s+|that\s+|this\s+)?(?:zip|md|pdf|file|doc|document|archive|folder|it|that))|"
+    r"(?:(?:read|open|extract|inspect|show|summari[sz]e|explain)\s+(?:the\s+|that\s+|this\s+)?(?:zip|md|pdf|file|doc|document|archive|it|that)(?:\s+(?:inside|content|contents))?)"
+    r")\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
 _SUBJECT_RE = re.compile(r"\b(?:about|on|for|of|regarding)\s+(.+)$", re.IGNORECASE)
 _FILE_FORMAT_RE = re.compile(r"\b(pdf|html|zip|document|notes|summary|next chapter)\b", re.I)
 
@@ -35,6 +42,7 @@ def is_contextual_followup(text: str) -> bool:
         _FOLLOWUP_RE.fullmatch(text or "")
         or _WEB_FOLLOWUP_RE.fullmatch(text or "")
         or _TASK_CONTINUATION_RE.fullmatch(text or "")
+        or _FILE_FOLLOWUP_RE.fullmatch(text or "")
     )
 
 
@@ -99,6 +107,12 @@ def resolve_contextual_followup(text: str, recent: list[dict[str, Any]]) -> dict
         instruction = (
             f"Search the web for current, reliable information about {topic_label}. "
             "Use the topic from the previous substantive user request; do not search for the words 'search online'."
+        )
+    elif _FILE_FOLLOWUP_RE.fullmatch(text or ""):
+        instruction = (
+            f"The user is asking about a file or archive from the previous turn ({topic_label}): {text.strip()}. "
+            "Use file-tools (such as read_any_file or read_pdf) on the exact filename mentioned in the previous turn "
+            "(or inspect/read the archive member if it is inside a ZIP)."
         )
     elif _TASK_CONTINUATION_RE.fullmatch(text or ""):
         instruction = (

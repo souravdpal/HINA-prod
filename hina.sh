@@ -3,6 +3,7 @@
 #
 #   ./hina.sh                         show all available commands
 #   ./hina.sh start                      web app + gateway + model host, local only
+#   ./hina.sh start-agent                start only the Python model host
 #   ./hina.sh stop
 #   ./hina.sh restart
 #   ./hina.sh status
@@ -36,6 +37,7 @@ MODEL_PID_FILE="$ROOT_DIR/.hina-model-host.pid"
 LOG_FILE="$ROOT_DIR/.hina-app.log"
 GATEWAY_PID="$RUN_DIR/gateway.pid"   # legacy; the gateway is now owned by run-local.mjs
 PROXY_PID="$RUN_DIR/proxy.pid";      PROXY_LOG="$RUN_DIR/proxy.log"
+PROXY_PORT_FILE="$RUN_DIR/proxy-port"
 TUNNEL_PID="$RUN_DIR/tunnel.pid";    TUNNEL_LOG="$RUN_DIR/tunnel.log"
 TUNNEL_KIND_FILE="$RUN_DIR/tunnel.kind"
 MODE_FILE="$RUN_DIR/mode"                     # "local" or "expose"
@@ -45,6 +47,7 @@ SHARE_TOKEN_FILE="$RUN_DIR/share-token"
 # ------------------------------------------------------------- settings ----
 WEB_PORT="${HINA_WEB_PORT:-3000}"
 GATEWAY_PORT="${HINA_GATEWAY_PORT:-8787}"
+PROXY_PORT_WAS_SET="${HINA_PROXY_PORT+x}"
 PROXY_PORT="${HINA_PROXY_PORT:-8080}"
 DEFAULT_TUNNEL="${HINA_TUNNEL:-cloudflared}"
 
@@ -314,8 +317,63 @@ new_share_token() {
   (umask 077; od -An -tx1 -N24 /dev/urandom | tr -d ' \n' >"$SHARE_TOKEN_FILE")
 }
 
+proxy_port_available() {
+  node - "$1" >/dev/null 2>&1 <<'NODE'
+const net = require("node:net");
+const portText = process.argv[2] ?? "";
+if (!/^[0-9]{1,5}$/.test(portText)) process.exit(2);
+const port = Number(portText);
+if (!Number.isInteger(port) || port < 1 || port > 65535) process.exit(2);
+const server = net.createServer();
+server.once("error", () => process.exit(1));
+server.listen(port, "127.0.0.1", () => server.close());
+NODE
+}
+
+select_proxy_port() {
+  local status base candidate limit
+  if proxy_port_available "$PROXY_PORT"; then
+    return 0
+  else
+    status=$?
+  fi
+
+  if [[ "$status" -eq 2 ]]; then
+    err "Invalid access proxy port: $PROXY_PORT (expected 1-65535)."
+    return 1
+  fi
+
+  if [[ -n "$PROXY_PORT_WAS_SET" || -n "${HINA_CF_TUNNEL_TOKEN:-}" ]]; then
+    err "Access proxy port $PROXY_PORT is already in use."
+    err "Stop its listener or choose a free HINA_PROXY_PORT matching your tunnel route."
+    return 1
+  fi
+
+  base=$((10#$PROXY_PORT))
+  limit=$((base + 20))
+  if ((limit > 65535)); then limit=65535; fi
+  for ((candidate = base + 1; candidate <= limit; candidate++)); do
+    if proxy_port_available "$candidate"; then
+      log "Access proxy port $base is occupied; using free port $candidate."
+      PROXY_PORT="$candidate"
+      return 0
+    fi
+  done
+
+  err "No free access proxy port found between $base and $limit."
+  err "Stop a listener or set HINA_PROXY_PORT to a free port."
+  return 1
+}
+
 start_proxy() {
-  stop_managed "Old proxy" "$PROXY_PID" "$PROXY_JS" || true
+  if [[ ! -f "$PROXY_JS" ]]; then
+    err "Access proxy script is missing: $PROXY_JS"
+    return 1
+  fi
+  stop_managed "Old proxy" "$PROXY_PID" "$PROXY_JS" || return 1
+  select_proxy_port || return 1
+  : >"$PROXY_LOG"
+  printf '%s\n' "$PROXY_PORT" >"$PROXY_PORT_FILE"
   new_share_token
   HINA_SHARE_TOKEN="$(<"$SHARE_TOKEN_FILE")" HINA_PROXY_PORT="$PROXY_PORT" \
     HINA_WEB_PORT="$WEB_PORT" HINA_GATEWAY_PORT="$GATEWAY_PORT" \
@@ -479,10 +537,23 @@ start_exposed() {
   mkdir -p "$RUN_DIR"
   ensure_dependencies
   have curl || { err "curl is required."; return 1; }
-  printf 'expose\n' >"$MODE_FILE"
 
-  start_proxy
-  start_tunnel "$kind"
+  if ! start_proxy; then
+    if ! managed_running "$PROXY_PID" "$PROXY_JS"; then
+      rm -f -- "$PROXY_PID" "$PROXY_PORT_FILE" "$SHARE_TOKEN_FILE"
+    fi
+    return 1
+  fi
+  if ! start_tunnel "$kind"; then
+    if stop_managed "Access proxy" "$PROXY_PID" "$PROXY_JS"; then
+      rm -f -- "$SHARE_TOKEN_FILE" "$PROXY_PORT_FILE"
+    else
+      err "The access proxy may still be running; use ./hina.sh stop to retry cleanup."
+    fi
+    rm -f -- "$PUBLIC_URL_FILE" "$TUNNEL_KIND_FILE"
+    return 1
+  fi
+  printf 'expose\n' >"$MODE_FILE"
 
   local public_url ws_url
   public_url="$(<"$PUBLIC_URL_FILE")"
@@ -515,7 +586,11 @@ stop_all() {
   kind="$(cat "$TUNNEL_KIND_FILE" 2>/dev/null || true)"
   needle="${kind:-cloudflared}"
   stop_managed "Tunnel" "$TUNNEL_PID" "$needle" || failed=1
-  stop_managed "Access proxy" "$PROXY_PID" "$PROXY_JS" || failed=1
+  if stop_managed "Access proxy" "$PROXY_PID" "$PROXY_JS"; then
+    rm -f -- "$PROXY_PORT_FILE"
+  else
+    failed=1
+  fi
   stop_managed "Gateway" "$GATEWAY_PID" "$GATEWAY_JS" || failed=1
   rm -f -- "$MODE_FILE" "$PUBLIC_URL_FILE" "$SHARE_TOKEN_FILE" "$TUNNEL_KIND_FILE"
   return "$failed"
@@ -531,7 +606,9 @@ show_status() {
   local mp; mp="$(find_model_host_process || true)"
   if [[ -n "$mp" ]]; then row "Model host" "running (PID $mp)"; else row "Model host" "stopped"; fi
   if curl -fsS --max-time 1 "http://127.0.0.1:$GATEWAY_PORT/health" >/dev/null 2>&1; then row "Gateway" "healthy on :$GATEWAY_PORT"; else row "Gateway" "not answering"; fi
-  if managed_running "$PROXY_PID" "$PROXY_JS"; then row "Access proxy" "running on :$PROXY_PORT"; else row "Access proxy" "off"; fi
+  local proxy_port="$PROXY_PORT"
+  if [[ -f "$PROXY_PORT_FILE" ]]; then proxy_port="$(<"$PROXY_PORT_FILE")"; fi
+  if managed_running "$PROXY_PID" "$PROXY_JS"; then row "Access proxy" "running on :$proxy_port"; else row "Access proxy" "off"; fi
   if [[ -n "$kind" ]] && managed_running "$TUNNEL_PID" "$kind"; then row "Tunnel" "$kind -> $(cat "$PUBLIC_URL_FILE" 2>/dev/null || echo '?')"; else row "Tunnel" "off"; fi
 }
 
@@ -558,11 +635,24 @@ doctor() {
   ((ok)) || return 1
 }
 
+start_agent() {
+  if [[ ! -x "$MODEL_PYTHON" ]]; then
+    err "Python virtual environment is missing. Run ./hina.sh start first."
+    return 1
+  fi
+  if ! curl -fsS --max-time 1 "http://127.0.0.1:$GATEWAY_PORT/health" >/dev/null 2>&1; then
+    err "Hina gateway is not running on port $GATEWAY_PORT. Start Hina first."
+    return 1
+  fi
+  start_model_host
+}
+
 usage() {
   cat >&2 <<EOF
 Usage: $0 <command>
   help                          show this command list
   start                         start Hina locally
+  start-agent                   start only the Python model host (requires a running gateway)
   stop                          stop everything this script started
   restart                       stop, then start in the same mode
   status                        show what is running
@@ -583,6 +673,7 @@ fi
 
 case "${1:-}" in
   start) start_local ;;
+  start-agent) start_agent ;;
   stop) stop_all || true ;;
   restart)
     prev_mode="$(current_mode)"; prev_kind="$(cat "$TUNNEL_KIND_FILE" 2>/dev/null || true)"

@@ -86,6 +86,19 @@ def _clean_search_keywords(text: str) -> str:
     return cleaned[:200]
 
 
+def _clean_memory_keywords(text: str) -> str:
+    cleaned = re.sub(
+        r"\b(?:do you|can you|could you|remember|recall|past chats?|previous(?:ly| chat| conversation)?|"
+        r"what did we|when did we|what did i|when did i|talk about|talked about|discuss(?:ed)?|"
+        r"tell you|say about|mention(?:ed)?|earlier|last time)\b",
+        " ",
+        text.strip(),
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!?;:-")
+    return cleaned[:160] or text.strip()[:160]
+
+
 def is_memory_request(user_text: str) -> bool:
     return bool(_MEMORY_REQUEST_RE.search(user_text))
 
@@ -167,6 +180,8 @@ def _tool_request_needs_planning(user_text: str) -> bool:
 
 def _likely_mcp_servers(user_text: str, configured_servers: List[str]) -> List[str]:
     requested: set[str] = set()
+    if "memory" in configured_servers:
+        requested.add("memory")
     if is_web_search_followup(user_text):
         requested.add("web-research")
     elif is_contextual_followup(user_text):
@@ -270,8 +285,11 @@ def _fallback_plan(user_text: str, available_tools: set[str]) -> List[Dict[str, 
             "arguments": {"query": image_query, "max_results": 20, "safe_search": "Moderate"},
         })
     if is_memory_request(user_text):
+        mem_query = _clean_memory_keywords(user_text)
+        if "search_saved_memories" in available_tools:
+            steps.append({"purpose": "Search saved memories for durable user facts.", "tool": "search_saved_memories", "arguments": {"query": mem_query, "limit": 5}})
         if "search_past_chats" in available_tools:
-            steps.append({"purpose": "Search the conversation history for the requested context.", "tool": "search_past_chats", "arguments": {"query": user_text, "limit": 5}})
+            steps.append({"purpose": "Search the conversation history for the requested context.", "tool": "search_past_chats", "arguments": {"query": mem_query, "limit": 5}})
     if _is_file_tool_request(user_text):
         # File creation arguments need content generation, so defer those requests to the planner.
         if re.search(r"\b(?:read|open|extract|summari[sz]e)\b.*\.pdf\b", user_text, re.I) and "read_pdf" in available_tools:
@@ -328,6 +346,8 @@ def _planner_prompt(tool_catalog: List[Dict[str, Any]], skill_context: str = "")
         "steps that can satisfy it. Decompose multi-part requests so EVERY independent objective has its own tool step "
         "(for example, music + web search, or code + docker_run_test). Use current search for current "
         "facts, and use image search when images are requested. Avoid duplicate or speculative calls. "
+        "Always use memory tools (`search_saved_memories` and `search_past_chats` with 2-3 focused keywords) "
+        "whenever the user refers to prior chats, earlier files/attachments, preferences, or past decisions. "
         "When a user provides a website URL and asks about that site, call read_website on that exact URL before making claims. "
         f"Choose only tools in this catalog: {catalog}\n"
         + (f"Read these relevant server skills before choosing and calling tools:\n{skill_context}\n" if skill_context else "")

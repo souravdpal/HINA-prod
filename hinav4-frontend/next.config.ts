@@ -1,9 +1,14 @@
 import type { NextConfig } from "next";
 
+const chatOriginHost = process.env.NEXT_PUBLIC_CHAT_WS_URL
+  ? new URL(process.env.NEXT_PUBLIC_CHAT_WS_URL).hostname
+  : undefined;
+
 const nextConfig: NextConfig = {
   allowedDevOrigins: [
     "192.168.1.104",
     "mowing-resistant-pamphlet.ngrok-free.dev",
+    ...(chatOriginHost ? [chatOriginHost] : []),
   ],
   devIndicators: false,
   experimental: {

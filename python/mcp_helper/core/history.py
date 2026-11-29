@@ -12,6 +12,16 @@ from typing import Any
 
 HISTORY_DB = Path(__file__).resolve().parents[1] / "data" / "conversation_history.sqlite3"
 _TOKEN_RE = re.compile(r"[\w'-]{2,}", re.UNICODE)
+_MEMORY_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did", "do",
+    "does", "for", "from", "had", "has", "have", "he", "her", "him", "his", "how",
+    "in", "is", "it", "its", "last", "me", "my", "of", "on", "or", "our", "past",
+    "please", "remember", "recall", "said", "say", "she", "tell", "that", "the",
+    "their", "them", "they", "this", "to", "told", "was", "we", "were", "what",
+    "when", "where", "which", "who", "why", "will", "with", "would", "you", "your",
+    "about", "chat", "chats", "conversation", "conversations", "earlier", "inside",
+    "memory", "memories", "previous", "previously", "talk", "talked", "talking",
+}
 
 
 class _ClosingConnection(sqlite3.Connection):
@@ -65,6 +75,12 @@ def _terms(query: str) -> list[str]:
     return list(dict.fromkeys(token.casefold() for token in _TOKEN_RE.findall(query)))[:16]
 
 
+def _search_terms(query: str) -> list[str]:
+    all_terms = _terms(query)
+    filtered = [term for term in all_terms if term not in _MEMORY_STOPWORDS]
+    return filtered or all_terms
+
+
 def _with_date(row: dict[str, Any]) -> dict[str, Any]:
     row["date"] = datetime.fromtimestamp(float(row["created_at"])).astimezone().strftime("%Y-%m-%d %H:%M")
     return row
@@ -98,7 +114,7 @@ def recent_turns(limit: int = 2, session_id: str | None = None) -> list[dict[str
 
 
 def search_history(query: str, limit: int = 5, session_id: str | None = None) -> list[dict[str, Any]]:
-    terms = _terms(query)
+    terms = _search_terms(query)
     if not terms:
         return []
     limit = max(1, min(10, limit))
@@ -161,20 +177,42 @@ def save_memory(content: str, tags: str = "") -> int:
 
 
 def search_memories(query: str, limit: int = 5) -> list[dict[str, Any]]:
-    terms = _terms(query)
+    terms = _search_terms(query)
     if not terms:
-        return []
+        return recent_memories(limit)
+    limit = max(1, min(10, limit))
+    candidates: dict[int, dict[str, Any]] = {}
     with _connect() as db:
+        match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
         try:
             rows = db.execute(
                 "SELECT m.id,m.content,m.tags,m.created_at,bm25(memories_fts) AS rank "
                 "FROM memories_fts JOIN memories m ON m.id=memories_fts.rowid "
-                "WHERE memories_fts MATCH ? ORDER BY rank LIMIT ?",
-                (" OR ".join('"' + term + '"' for term in terms), max(1, min(10, limit))),
+                "WHERE memories_fts MATCH ? ORDER BY rank LIMIT 30",
+                (match_query,),
             ).fetchall()
-            return [_with_date(dict(row)) for row in rows]
+            for row in rows:
+                candidates[int(row["id"])] = dict(row)
         except sqlite3.OperationalError:
-            return []
+            pass
+        rows = db.execute(
+            "SELECT id,content,tags,created_at FROM memories ORDER BY id DESC LIMIT 300"
+        ).fetchall()
+        for row in rows:
+            candidates.setdefault(int(row["id"]), dict(row))
+
+    query_set = set(terms)
+    scored = []
+    for row in candidates.values():
+        searchable = f"{row['tags']} {row['content']}".casefold()
+        content_terms = set(_terms(searchable))
+        overlap = len(query_set & content_terms) / max(1, len(query_set))
+        fuzzy = difflib.SequenceMatcher(None, " ".join(terms), " ".join(_terms(searchable)[:80])).ratio()
+        score = max(overlap, fuzzy * 0.65)
+        if score >= 0.16:
+            row["score"] = round(score, 3)
+            scored.append(row)
+    return [_with_date(row) for row in sorted(scored, key=lambda row: (row["score"], row["created_at"]), reverse=True)[:limit]]
 
 
 def recent_memories(limit: int = 5) -> list[dict[str, Any]]:
@@ -188,12 +226,13 @@ def recent_memories(limit: int = 5) -> list[dict[str, Any]]:
 
 def format_context(query: str, session_id: str | None = None) -> str:
     recent = recent_turns(2, session_id=session_id)
+    meaningful = _search_terms(query)
     # Search across ALL sessions so new chats recall prior-session facts.
-    relevant = search_history(query, 3, session_id=None) if len(_terms(query)) >= 2 else []
+    relevant = search_history(" ".join(meaningful), 3, session_id=None) if meaningful else []
     recent_ids = {int(row["id"]) for row in recent}
-    relevant = [row for row in relevant if int(row["id"]) not in recent_ids and row["score"] >= 0.25]
+    relevant = [row for row in relevant if int(row["id"]) not in recent_ids and row["score"] >= 0.22]
 
-    matched_memories = search_memories(query, 4) if _terms(query) else []
+    matched_memories = search_memories(" ".join(meaningful), 4) if meaningful else []
     if not matched_memories:
         matched_memories = recent_memories(4)
 

@@ -146,6 +146,19 @@ OUTPUT_DIR = BASE_DIR / "outputs"
 
 TURN_STATE_DIR = HERE / "data" / "turn_state"
 
+
+def _remove_unverified_output(filename: str) -> None:
+    if not filename:
+        return
+    try:
+        root = OUTPUT_DIR.resolve()
+        candidate = (root / Path(filename).name).resolve()
+        if candidate.is_relative_to(root) and candidate.is_file():
+            candidate.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _docker_ledger(observations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     rows = [
         o for o in observations
@@ -669,7 +682,10 @@ def _looks_like_generation_refusal(text: str) -> bool:
     return bool(re.search(
         r"\b(?:i\s+)?(?:cannot|can't|am unable to|could not|couldn't)\s+(?:create|provide|write|prepare|generate)\b|"
         r"(?:not enough|insufficient)\s+(?:relevant\s+)?(?:evidence|information|sources)|"
-        r"no source-backed content",
+        r"no source-backed content|"
+        r"cloudflare\s+bot[- ]verification|bot[- ]verification\s+artifacts?|"
+        r"the\s+current\s+document\s+contains\b.*\b(?:artifacts?|no\s+actual)|"
+        r"\bi\s+need\s+to\s+re-research\b|\blet\s+me\s+search\s+for\s+this\b",
         text or "",
         re.I,
     ))
@@ -879,8 +895,11 @@ async def _create_research_pdf(
             ),
             None,
         )
+        summary_text = str(page.get("summary") or "").strip()[:3500] if page else ""
+        if _looks_like_generation_refusal(summary_text):
+            summary_text = ""
         evidence_sources.append({
-            "summary": (str(page.get("summary") or "").strip()[:3500] if page else ""),
+            "summary": summary_text,
             "links": [link],
         })
 
@@ -982,6 +1001,7 @@ async def _create_research_pdf(
             except Exception:
                 logger.exception("Bounded research PDF repair failed")
     if not verification.get("ok"):
+        _remove_unverified_output(created_name)
         observation["ok"] = False
         observation["error"] = str(verification.get("reason") or "The created PDF did not pass verification.")[:280]
     summary = str(observation.get("error") or observation.get("summary") or "PDF created and checked")[:160]
@@ -1115,7 +1135,19 @@ async def _synthesize_and_emit(
     other_tools_used = any(item.get("tool") not in {"search_images", "search_pinterest", None} for item in observations)
     if (infer_image_query(user_request) or image_tool_was_used) and not image_pdf_requested and not other_tools_used:
         if images:
-            await bridge.emit(images=images[:60], done=True)
+            image_obs = [
+                item for item in observations
+                if not item.get("ignored") and item.get("tool") in {"search_images", "search_pinterest"} and item.get("ok")
+            ]
+            if len(image_obs) > 1:
+                labels = [
+                    str(item.get("query") or item.get("purpose") or f"Search {idx}").strip()
+                    for idx, item in enumerate(image_obs, 1)
+                ]
+                summary_text = "Combined image results for:\n" + "\n".join(f"- **{lbl}**" for lbl in labels)
+                await bridge.emit(text=summary_text, images=images[:60], done=True)
+            else:
+                await bridge.emit(images=images[:60], done=True)
         else:
             await bridge.emit(text="No image results were returned.", done=True)
         return
@@ -1254,7 +1286,6 @@ async def _synthesize_and_emit(
         done=True,
     )
 
-
 async def _run_planned_agent_turn(
     user_text: str,
     tool_schemas: List[Dict[str, Any]],
@@ -1293,11 +1324,6 @@ async def _run_planned_agent_turn(
 
     manifest = build_capability_manifest(entries, tool_schemas, tool_to_server, connection_errors)
     capability_summary = get_capabilities_summary(manifest)
-    connected_tool_names = sorted({
-        str(schema.get("name")) for schema in tool_schemas
-        if schema.get("name") and schema.get("name") != "ui_send"
-    })
-    # Skill playbooks are already loaded into _TURN_SKILL_CONTEXT; avoid noisy per-server tool cards.
 
     if not _tool_request_needs_planning(user_text) and not _TURN_THINKING.get():
         direct = await _call_registry_async(
@@ -1337,8 +1363,6 @@ async def _run_planned_agent_turn(
             },
             "required": params.get("required", []),
         })
-
-    # Connected capabilities are passed to the planner prompt without emitting a synthetic tool_catalog card.
 
     await bridge.emit(status="Planning the steps…", icon="Brain")
     is_file_request = _is_file_tool_request(user_text)
@@ -1849,6 +1873,7 @@ async def _run_planned_agent_turn(
                     except Exception:
                         logger.exception("Bounded PDF repair failed")
             if not verification.get("ok"):
+                _remove_unverified_output(created_name)
                 observation["ok"] = False
                 observation["error"] = str(verification.get("reason") or "The created file did not pass verification.")[:280]
             else:
@@ -1932,6 +1957,57 @@ async def _run_planned_agent_turn(
             )
 
     observations = [completed[index] for index, _ in unique_steps if index in completed]
+
+    failed_steps = [
+        obs for obs in observations
+        if not obs.get("ok")
+        and not obs.get("ignored")
+        and obs.get("tool") not in {"docker_session_exec", "docker_run_test", "create_pdf"}
+    ]
+    if failed_steps and not bridge.cancelled:
+        first_fail = failed_steps[0]
+        ftool = first_fail.get("tool")
+        if isinstance(ftool, str) and ftool in tool_to_session:
+            await bridge.emit(status=f"Auto-retrying {ftool} after error…", icon="Wrench")
+            retry_res = await _call_registry_async(
+                prompt=(
+                    "A tool step failed. Inspect the error and return ONLY JSON with corrected arguments "
+                    'for the tool, or {"skip": true} if unrecoverable: {"skip": bool, "arguments": object}.'
+                ),
+                query=json.dumps({
+                    "user_request": agent_request[:2000],
+                    "tool": ftool,
+                    "error": str(first_fail.get("error") or first_fail.get("summary") or "")[:600],
+                    "schema": schema_by_name.get(ftool, {}).get("parameters", {}),
+                }, ensure_ascii=False, default=str),
+                mode=Mode.COMMAND,
+                fmt=Format.JSON,
+                json_schema_hint={
+                    "type": "object",
+                    "properties": {"skip": {"type": "boolean"}, "arguments": {"type": "object"}},
+                    "required": ["skip", "arguments"],
+                },
+                max_tokens=500,
+            )
+            retry_plan = retry_res.data if retry_res.ok and isinstance(retry_res.data, dict) else (
+                JSONSanitizer.extract_and_parse(retry_res.text) if retry_res.ok else None
+            )
+            if isinstance(retry_plan, dict) and not retry_plan.get("skip") and isinstance(retry_plan.get("arguments"), dict):
+                _, retry_obs = await execute_step(
+                    len(unique_steps) + len(observations) + 1,
+                    {
+                        "id": f"retry_{ftool}",
+                        "action": ftool,
+                        "purpose": f"Auto-retry {ftool} after resolving previous error.",
+                        "tool": ftool,
+                        "arguments": retry_plan["arguments"],
+                        "input_from": [],
+                        "output_key": f"retry_{ftool}_result",
+                    },
+                )
+                if retry_obs.get("ok"):
+                    first_fail["ignored"] = True
+                observations.append(retry_obs)
 
     web_result = next(
         (item for item in reversed(observations) if item.get("tool") == "web_search" and item.get("ok") and not item.get("ignored")),
@@ -2171,7 +2247,12 @@ async def _run_planned_agent_turn(
                 observations.append(step_obs)
 
     critic_review: Dict[str, Any] = {"passed": True, "reason": "Skipped"}
-    if not bridge.cancelled and observations and (_TURN_THINKING.get() or _TURN_ATTACHMENTS.get()):
+    wants_critique = bool(
+        _TURN_THINKING.get()
+        or _TURN_ATTACHMENTS.get()
+        or re.search(r"\b(?:critique|debug|fix|verify|check|audit|review)\b", user_text, re.I)
+    )
+    if not bridge.cancelled and observations and wants_critique:
         await bridge.emit(status="Critiquing execution against your intent…", icon="Check")
         critic_res = await _call_registry_async(
             prompt=(
@@ -2263,7 +2344,6 @@ async def _run_planned_agent_turn(
         search_retry_failure=search_retry_failure or None,
         uninvoked_tools=uninvoked_tools,
     )
-
 
 async def _connect_mcp_server(server_name: str, params: StdioServerParameters):
     """Connect one MCP server with task-local AnyIO context cleanup."""

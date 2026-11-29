@@ -46,6 +46,12 @@ _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,119}$")
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
 _PDF_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+_BOT_ARTIFACT_OR_META_RE = re.compile(
+    r"(?:cloudflare\s+bot[- ]verification|bot[- ]verification\s+artifacts?|"
+    r"the\s+current\s+document\s+contains\b.*\b(?:artifacts?|no\s+actual)|"
+    r"\bi\s+need\s+to\s+re-research\b|\blet\s+me\s+search\s+for\s+this\b)",
+    re.IGNORECASE,
+)
 _MAX_PDF_IMAGES = 12
 _MAX_IMAGE_DOWNLOAD_BYTES = 4_000_000
 _MAX_TOTAL_IMAGE_DOWNLOAD_BYTES = 18_000_000
@@ -182,6 +188,7 @@ def _pdf_inline(text: str) -> str:
     safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
     safe = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"<i>\1</i>", safe)
     safe = re.sub(r"`([^`]+)`", r'<font name="Courier">\1</font>', safe)
+
     def hold_url(match: re.Match[str]) -> str:
         url = match.group(0).rstrip(".,;)")
         trailing = match.group(0)[len(url):]
@@ -194,6 +201,7 @@ def _pdf_inline(text: str) -> str:
             f'<link href={quoteattr(url)} color="#087a56">{escape(label)}</link>',
         )
     return safe
+
 
 mcp = MCPServer("Hina Files")
 
@@ -248,6 +256,8 @@ def _atomic_write_text(target: Path, content: str) -> None:
 async def create_html_artifact(title: str, html: str) -> str:
     """Save a standalone HTML page and open it as a live, sandboxed canvas preview."""
     html = clean_code_fence(html, "html")
+    if not html or not html.strip():
+        raise ValueError("HTML artifact content cannot be empty.")
     issues = validate_html_artifact(html)
     if issues:
         raise ValueError("HTML artifact validation failed: " + " ".join(issues))
@@ -284,10 +294,12 @@ def create_file(filename: str, content: str, encoding: str = "text") -> str:
     if normalized_encoding == "text":
         if not content.strip():
             raise ValueError("Text file content cannot be empty.")
+        content = clean_code_fence(content)
+        if not content.strip():
+            raise ValueError("Text file content cannot be empty after cleaning fences.")
         issues = validate_generated_file(filename, content)
         if issues:
             raise ValueError("File validation failed: " + " ".join(issues))
-        content = clean_code_fence(content)
     data = base64.b64decode(content, validate=True) if normalized_encoding == "base64" else content.encode("utf-8")
     if len(data) > MAX_FILE_BYTES:
         raise ValueError("Files are limited to 2 MB.")
@@ -549,6 +561,8 @@ def create_pdf(filename: str, title: str, content: str, images: list[dict] | Non
         raise ValueError("PDF content cannot be empty.")
     if contains_internal_tool_markup(content):
         raise ValueError("PDF content contains internal tool-call markup. Regenerate the document text before saving.")
+    if _BOT_ARTIFACT_OR_META_RE.search(content):
+        raise ValueError("PDF content contains bot-verification or internal meta notes instead of the requested document.")
     image_results = _normalized_pdf_image_results(images)
     if images and not image_results:
         raise ValueError("No valid image-search result URLs were supplied. No PDF was created.")

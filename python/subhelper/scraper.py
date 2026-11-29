@@ -115,6 +115,16 @@ IMAGE_JUNK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BOT_CHALLENGE_RE = re.compile(
+    r"(?:just a moment\.\.\.|attention required!\s*\|\s*cloudflare|"
+    r"enable javascript and cookies to continue|"
+    r"checking (?:your browser|if the site connection is secure)|"
+    r"verify you are human|cloudflare ray id|"
+    r"please complete the security check|"
+    r"ddos protection by cloudflare|cf-browser-verification)",
+    re.IGNORECASE,
+)
+
 STOPWORDS = set(
     "a an and are as at be by for from has have how in is it of on or that the this to was "
     "what when where which who why will with you your i we they not can do does did".split()
@@ -276,6 +286,13 @@ def _make_soup(content: bytes) -> BeautifulSoup:
         return BeautifulSoup(content, "lxml")
     except FeatureNotFound:
         return BeautifulSoup(content, "html.parser")
+
+
+def _is_bot_challenge(title: str, text: str) -> bool:
+    combined = f"{title}\n{text[:2500]}".strip()
+    if not combined:
+        return False
+    return bool(_BOT_CHALLENGE_RE.search(combined))
 
 
 # --------------------------------------------------------------------------- #
@@ -544,8 +561,11 @@ def scrape_page(
     if cache_file and cache_file.exists() and (time.time() - cache_file.stat().st_mtime < CACHE_TTL_SECONDS):
         try:
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            cached["text"] = cached["text"][:max_chars]
-            return cached
+            if _is_bot_challenge(str(cached.get("page_title") or ""), str(cached.get("text") or "")):
+                cache_file.unlink(missing_ok=True)
+            else:
+                cached["text"] = cached["text"][:max_chars]
+                return cached
         except (OSError, ValueError, KeyError):
             pass
 
@@ -576,6 +596,14 @@ def scrape_page(
             title = soup.title.get_text(" ", strip=True) if soup.title else domain_of(final_url)
             images = [asdict(im) for im in extract_images_from_soup(soup, final_url, max_images_per_page)]
             text = extract_main_text(soup)
+
+        if _is_bot_challenge(title, text):
+            return {
+                **blank,
+                "final_url": final_url,
+                "status_code": status,
+                "error": "Blocked by bot verification",
+            }
 
         result = {
             **blank,
