@@ -18,6 +18,8 @@ Open [http://localhost:3000](http://localhost:3000) with your browser to see the
 
 `npm run dev` starts the web app and the local chat gateway together. Keep the Python model host running as a separate process; the chat header shows whether the gateway and model are ready.
 
+To install project dependencies and run the complete local stack from the repository root, use [`./hina.sh start`](../hina.sh). It creates or updates the Python virtual environment, installs Python and frontend packages, then starts the app, gateway, and model host. Stop the stack with [`./hina.sh stop`](../hina.sh). See the [root README](../README.md) for setup and configuration.
+
 ## Access from a phone on the same Wi-Fi
 
 The computer's current Wi-Fi IP is `192.168.1.104`. From `hinav4-frontend/`, start the app and bind the gateway to that address:

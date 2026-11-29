@@ -1,0 +1,10 @@
+# Core model-host and web-research dependencies
+mcp>=2.0,<3.0
+requests>=2.32,<3.0
+beautifulsoup4>=4.13,<5.0
+python-dotenv>=1.0,<2.0
+scrapetube>=2.6,<3.0
+undetected-chromedriver>=3.5.5,<4.0
+
+# AI providers, PDF handling, image support, and Selenium
+-r python/mcp_helper/requirements-ai.txt

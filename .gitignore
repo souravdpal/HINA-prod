@@ -1,17 +1,65 @@
-# Local credentials and generated music state
+# Local credentials
 .env
 .env.*
 !.env.example
+
+# Python environments, bytecode, and test caches
+python/hinav4/
+**/.venv/
+**/venv/
 __pycache__/
 *.py[cod]
-**/music_data.db
-**/music_data.db-shm
-**/music_data.db-wal
-**/conversation_history.sqlite3*
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.tox/
+.coverage
+htmlcov/
 
-# Runtime search caches, browser profiles, and generated deliverables
+# Local databases and runtime state
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+/python/mcp_helper/data/
+
+# Generated outputs, research caches, and browser profiles
 **/search_data/
 **/outputs/
 **/artifacts/
 **/.chrome_profile/
 *.pdf
+
+# Temporary files and logs
+*.tmp
+*.temp
+*.log
+*.bak
+*.orig
+*.rej
+tmp/
+temp/
+
+# Node build products
+**/node_modules/
+**/.next/
+**/.turbo/
+**/out/
+**/dist/
+**/build/
+**/coverage/
+*.tsbuildinfo
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# hina.sh runtime files
+.hina-app.pid
+.hina-model-host.pid
+.hina-app.log

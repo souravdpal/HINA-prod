@@ -834,3 +834,60 @@
 .chat-history-list[data-expanded="true"] { max-height: 220px; overflow-y: auto; scrollbar-color: var(--line) transparent; }
 .sidebar-history-more { display: block; width: 100%; margin-top: 4px; padding: 5px 9px; border: 1px dashed rgb(52 211 153 / 22%); border-radius: 8px; background: transparent; color: var(--muted); font-size: 10px; text-align: center; transition: border-color .15s ease, color .15s ease, background .15s ease; }
 .sidebar-history-more:hover { border-color: rgb(52 211 153 / 45%); background: rgb(52 211 153 / 6%); color: var(--ink); }
+
+@media (max-width: 560px) {
+  .top, .list, .music-dock, .composer, .col { min-width: 0; }
+  .top { gap: 6px; padding-inline: 10px; }
+  .top-sidebar-mobile, .top-sidebar-reopen { width: 32px !important; height: 32px !important; flex: none; }
+  .top-title { flex: 1; }
+  .top-title strong { max-width: 100%; }
+  .conn-group { flex: none; }
+  .conn { gap: 0; font-size: 0; }
+  .top-cloud-link { width: 32px; height: 32px; flex: none; justify-content: center; padding: 0; }
+  .top-cloud-link span { display: none; }
+  .top > button { width: 32px; height: 32px; flex: none; }
+  .composer { padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
+  .composer-box { gap: 6px; padding: 7px; }
+  .composer textarea { min-width: 0; }
+  .btn-think { width: 38px; flex: none; justify-content: center; padding: 0; }
+  .btn-think span { display: none; }
+  .canvas header { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; padding: 9px 10px; }
+  .canvas header > strong { grid-column: 1; min-width: 0; }
+  .canvas-preview-state, .canvas header > .spacer { display: none; }
+  .canvas-actions { grid-column: 1 / -1; grid-row: 2; justify-content: space-between; min-width: 0; margin-top: 2px; }
+  .canvas header > button[aria-label="Copy"] { grid-column: 2; grid-row: 1; }
+  .canvas header > button[aria-label="Close canvas"] { grid-column: 3; grid-row: 1; }
+  .canvas-viewports { flex: none; }
+  .tabs { margin-left: 0; }
+  .cloud-root { box-sizing: border-box; padding: 16px 14px calc(28px + env(safe-area-inset-bottom)); }
+  .cloud-root *, .cloud-root *::before, .cloud-root *::after { box-sizing: border-box; }
+  .cloud-header { gap: 13px; }
+  .cloud-header-left { width: 100%; gap: 10px; }
+  .cloud-title-group { min-width: 0; flex: 1; gap: 9px; }
+  .cloud-title-group h1 { font-size: 18px; }
+  .cloud-title-group p { font-size: 11px; }
+  .cloud-header-actions { width: 100%; flex-wrap: nowrap; gap: 8px; }
+  .cloud-search-box { min-width: 0; flex: 1; }
+  .cloud-refresh-btn { flex: none; }
+  .cloud-tabs { gap: 6px; }
+  .cloud-tabs button { min-height: 36px; padding-inline: 11px; }
+  .cloud-count { flex: 1 0 100%; margin-left: 0; text-align: right; }
+  .cloud-card-meta span { overflow-wrap: anywhere; }
+  .cloud-modal { padding: 10px; }
+  .cloud-modal-panel { width: 100%; height: min(92dvh, 860px); border-radius: 12px; }
+  .cloud-modal-panel header { min-width: 0; padding: 10px; }
+  .cloud-modal-panel header > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cloud-modal-actions { flex: none; gap: 5px; }
+  .cloud-modal-actions a, .cloud-modal-actions button { padding: 6px 8px; }
+  .cloud-modal-body { padding: 9px; }
+}
+
+@media (max-width: 360px) {
+  .top-cloud-link { display: none; }
+  .canvas header { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .cloud-root { padding-inline: 10px; }
+  .cloud-back-btn { padding-inline: 9px; }
+  .cloud-card { padding: 12px; }
+  .cloud-card-actions { gap: 5px; }
+  .cloud-card-actions button, .cloud-card-actions a { gap: 4px; padding-inline: 8px; }
+}

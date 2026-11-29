@@ -46,9 +46,10 @@ The gateway broadcasts UI messages to all connections registered as agents and r
 ### Entrypoints and processes
 
 - `cd hinav4-frontend && npm run dev` runs `server/run-local.mjs dev`. For a loopback WebSocket URL, the launcher checks `/health`, starts `server/gateway.mjs` if needed, then starts the Next dev server. `npm start` uses the same wrapper with Next's production `start` mode.
+- `./hina.sh start` launches the development web app, gateway, and Python model host together; it activates `python/hinav4` and records managed process IDs. Run `./hina.sh stop` to stop those processes.
 - `node server/gateway.mjs` can start the gateway by itself. Defaults are `127.0.0.1:8787`, with UI WebSocket `/` and agent WebSocket `/agent`. It also serves `GET /health`.
 - `python/mcp_helper/model_host.py` is the Python entrypoint. It imports `core.model_host.main()`, which requires at least one provider key and then runs `UIBridge.serve(...)` to receive turns and music messages.
-- The model host does **not** start automatically with the Next app. Start it separately with the configured Python interpreter/environment.
+- `npm run dev` does not start the model host; use `./hina.sh start` for the full local stack or start the host separately with the configured Python interpreter/environment.
 - MCP processes are launched only when the planner connects to the selected servers. In `mcp_servers.json`, Python entries currently use absolute paths under `/home/sourav/hina_v4/python/...`; moving the checkout requires updating those commands or changing the config.
 - `python/subhelper/agent_host.py` is a small demo bridge host, not the production model loop. `python/mcp_helper/test_*.py` are test files, not runtime entrypoints.
 
