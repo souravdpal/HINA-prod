@@ -63,3 +63,4 @@ Thumbs.db
 .hina-app.pid
 .hina-model-host.pid
 .hina-app.log
+.vscode/
