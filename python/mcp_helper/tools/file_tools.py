@@ -405,6 +405,46 @@ def read_pdf(filename: str, max_pages: int = 30) -> str:
         raise RuntimeError("PDF reading needs pypdf installed in Hina's Python environment.") from error
     reader = PdfReader(str(path))
     text = "\n\n".join((page.extract_text() or "") for page in list(reader.pages)[:max(1, min(100, max_pages))])
+    if not text.strip():
+        # Scanned PDFs often contain page-sized raster images instead of a text
+        # layer. Use NVIDIA's document parser on those embedded page images,
+        # while leaving ordinary PDFs on the existing local extraction path.
+        try:
+            from core.config import load_env_files
+            from core.llm_client import AICaller
+
+            load_env_files()
+            caller = AICaller()
+            if caller.keypools.get("nvidia") and caller.keypools["nvidia"].current():
+                try:
+                    parse_page_limit = max(1, min(12, int(os.getenv("NVIDIA_PDF_OCR_MAX_PAGES", "6"))))
+                except ValueError:
+                    parse_page_limit = 6
+                parsed_pages = []
+                requested_pages = max(1, min(100, int(max_pages)))
+                for page_index, page in enumerate(list(reader.pages)[:min(requested_pages, parse_page_limit)]):
+                    try:
+                        images = list(page.images)
+                    except Exception:
+                        continue
+                    if not images:
+                        continue
+                    image = images[0]
+                    result = caller.parse_document_page(
+                        image.data,
+                        filename=str(getattr(image, "name", "") or f"page-{page_index + 1}.png"),
+                        options={"decoding": {"max_output_tokens": 1024}},
+                    )
+                    parsed = result.get("data") if result.get("ok") else None
+                    extracted = str(parsed.get("content") or "").strip() if isinstance(parsed, dict) else ""
+                    if extracted:
+                        parsed_pages.append(f"## Page {page_index + 1}\n{extracted}")
+                if parsed_pages:
+                    text = "\n\n".join(parsed_pages)
+        except Exception:
+            # Keep PDF reading useful even when the optional hosted parser,
+            # its key, or a particular embedded image is unavailable.
+            pass
     summary = "" if text.strip() else "No selectable text was found; this PDF may contain scanned pages."
     return json.dumps({"filename": path.name, "pages": len(reader.pages), "text": text[:80_000], "summary": summary}, ensure_ascii=False)
 

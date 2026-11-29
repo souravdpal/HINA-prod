@@ -8,6 +8,7 @@ A single-file orchestration layer across configured providers:
     gemini      (gem1..gem6 / GEMINI_API_KEY)          -> google-genai SDK
     sambanova   (nova1..nova2 / SAMBANOVA_API_KEY)      -> chat completions
     cerebras    (cb1..cb5 / CEREBRAS_API_KEY)           -> Cerebras SDK
+    nvidia      (nv_api / NVIDIA_API_KEY)               -> NVIDIA NIM OpenAI-compatible API
     copilot     (tk / GITHUB_PAT / Copilot environment) -> Copilot SDK
 
 Instead of registering models "by provider", every provider is broken into
@@ -111,7 +112,20 @@ MODE_TIER_ORDER: dict[Mode, list[Tier]] = {
     Mode.COMMAND: [Tier.LOW, Tier.MID],
 }
 
-PROVIDER_ORDER: list[str] = ["groq", "gemini", "sambanova", "cerebras", "copilot"]
+# NVIDIA model order is tuned per task: high-capability models lead coding,
+# complex reasoning, and normal chat; fast/light models lead agent loops and
+# formatting-only calls.
+NVIDIA_MODE_TIER_ORDER: dict[Mode, list[Tier]] = {
+    Mode.COMPLEX: [Tier.PRO, Tier.MID, Tier.LOW],
+    Mode.CODE: [Tier.PRO, Tier.MID, Tier.LOW],
+    Mode.CODE_FILES: [Tier.PRO, Tier.MID, Tier.LOW],
+    Mode.AGENT: [Tier.MID, Tier.PRO, Tier.LOW],
+    Mode.SUMMARIZER: [Tier.LOW, Tier.MID],
+    Mode.HUMAN: [Tier.PRO, Tier.MID, Tier.LOW],
+    Mode.COMMAND: [Tier.LOW, Tier.MID],
+}
+
+PROVIDER_ORDER: list[str] = ["nvidia", "groq", "gemini", "sambanova", "cerebras", "copilot"]
 
 
 # --------------------------------------------------------------------------- #
@@ -126,6 +140,9 @@ class ModelSpec:
     supports_json_mode: bool = False
     good_for_code: bool = False
     supports_chat: bool = True
+    supports_vision: bool = False
+    supports_tools: bool = True
+    specialized_task: Optional[str] = None
     notes: str = ""
     max_output_tokens: int = 8192
 
@@ -146,7 +163,114 @@ class ModelRegistry:
         "meta-llama/llama-prompt-guard-2-86m",
     }
 
+    # NVIDIA NIM IDs are the exact API model IDs. Task-specific endpoints such
+    # as embeddings and reranking are exposed separately below and never enter
+    # the general chat candidate list.
+    NVIDIA_SPECIALIZED = {
+        "embedding": {
+            "models": ["nvidia/nemotron-3.5-embed-8b", "nvidia/nemotron-3.5-embed-1b"],
+            "endpoint": "https://integrate.api.nvidia.com/v1/embeddings",
+        },
+        "rerank": {
+            "models": ["nvidia/nemotron-3.5-rerank-8b"],
+            "endpoint": "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-rerank-8b/reranking",
+        },
+        "document_parse": {
+            "models": ["nvidia/nemotron-3.5-parse"],
+            "endpoint": "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse",
+        },
+        "moderation": {
+            "models": [
+                "nvidia/nemotron-3.5-content-safety",
+                "nvidia/nemotron-content-safety-reasoning-4b",
+                "nvidia/llama-3.1-nemoguard-8b-content-safety",
+                "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+            ],
+            "endpoint": "https://integrate.api.nvidia.com/v1/chat/completions",
+        },
+        "topic_control": {
+            "models": ["nvidia/llama-3.1-nemoguard-8b-topic-control"],
+            "endpoint": "https://integrate.api.nvidia.com/v1/chat/completions",
+        },
+        "jailbreak_detection": {
+            "models": ["nvidia/nemoguard-jailbreak-detect"],
+            "endpoint": "https://integrate.api.nvidia.com/v1/chat/completions",
+        },
+        "translation": {
+            "models": ["nvidia/riva-translate-4b-instruct-v2"],
+            "endpoint": "https://integrate.api.nvidia.com/v1/chat/completions",
+        },
+        "usd_code": {
+            "models": ["nvidia/usdcode"],
+            "endpoint": "https://integrate.api.nvidia.com/v1/chat/completions",
+        },
+        "pii_detection": {
+            "models": ["fastino/gliner2-pii"],
+            "endpoint": "https://integrate.api.nvidia.com/v1/chat/completions",
+        },
+        "transcription": {
+            "models": ["nvidia/parakeet-1.1b-rnnt-multilingual-asr"],
+            "endpoint": "grpc.nvcf.nvidia.com:443",
+            "function_id_env": "NVIDIA_PARAKET_FUNCTION_ID",
+        },
+        "self_hosted_transcription": {
+            "models": ["nvidia/nemotron-transcribe"],
+            "endpoint": None,
+            "self_hosted_only": True,
+        },
+    }
+
+    MODEL_OPTIONS = {
+        ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"): {
+            "supports_vision": True,
+            "max_output_tokens": 16384,
+            "notes": "Multimodal reasoning, coding, and tool use.",
+        },
+        ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"): {
+            "max_output_tokens": 16384,
+            "notes": "High-capability reasoning and coding.",
+        },
+        ("nvidia", "nvidia/nemotron-3-super-120b-a12b"): {
+            "max_output_tokens": 16384,
+            "notes": "Text reasoning and agent execution.",
+        },
+        ("nvidia", "nvidia/llama-3.1-nemotron-ultra-253b-v1"): {
+            "max_output_tokens": 8192,
+            "notes": "Legacy high-capability reasoning model.",
+        },
+        ("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b"): {
+            "max_output_tokens": 8192,
+            "notes": "Fast agent and tool-calling model.",
+        },
+        ("nvidia", "nvidia/nemotron-3.5-bolt-e4b"): {
+            "max_output_tokens": 8192,
+            "notes": "Lightweight chat and routing model.",
+        },
+    }
+
     PROVIDERS: dict[str, dict[Tier, list[str]]] = {
+        "nvidia": {
+            Tier.PRO: [
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "nvidia/nemotron-3-ultra-550b-a55b",
+                "nvidia/nemotron-3-super-120b-a12b",
+                "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+            ],
+            Tier.MID: [
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "nvidia/nemotron-3-nano-30b-a3b",
+                "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+                "nvidia/llama-3.3-nemotron-super-49b-v1",
+                # NVIDIA's API catalog also hosts these strong chat fallbacks.
+                "deepseek-ai/deepseek-v4-flash",
+                "moonshotai/kimi-k3",
+                "meta/llama-3.3-70b-instruct",
+            ],
+            Tier.LOW: [
+                "nvidia/nemotron-3.5-bolt-e4b",
+                "nvidia/nvidia-nemotron-nano-9b-v2",
+            ],
+        },
         "groq": {
             Tier.PRO: ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"],
             Tier.MID: ["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-safeguard-20b"],
@@ -202,6 +326,7 @@ class ModelRegistry:
                         ("groq", "openai/gpt-oss-20b"): 65536,
                         ("groq", "openai/gpt-oss-120b"): 65536,
                     }
+                    options = cls.MODEL_OPTIONS.get((provider, mid), {})
                     cls.MODELS.setdefault((provider, mid), ModelSpec(
                         id=mid,
                         provider=provider,
@@ -209,7 +334,11 @@ class ModelRegistry:
                         supports_json_mode=mid in json_native,
                         good_for_code=tier in (Tier.MID, Tier.PRO),
                         supports_chat=not special_groq,
-                        max_output_tokens=output_limits.get((provider, mid), 8192),
+                        supports_vision=bool(options.get("supports_vision", False)),
+                        supports_tools=bool(options.get("supports_tools", True)),
+                        specialized_task=options.get("specialized_task"),
+                        notes=str(options.get("notes", "")),
+                        max_output_tokens=int(options.get("max_output_tokens", output_limits.get((provider, mid), 8192))),
                     ))
 
     @classmethod
@@ -217,10 +346,19 @@ class ModelRegistry:
         cls._build()
         out: list[ModelSpec] = []
         seen: set[tuple[str, str]] = set()
+        # Keep NVIDIA's model fallback sequence intact before crossing to a
+        # different provider, while still choosing tiers by task mode.
+        for tier in NVIDIA_MODE_TIER_ORDER.get(mode, MODE_TIER_ORDER.get(mode, [Tier.LOW])):
+            for mid in cls.PROVIDERS.get("nvidia", {}).get(tier, []):
+                key = ("nvidia", mid)
+                spec = cls.MODELS[key]
+                if key not in seen and spec.supports_chat and not spec.specialized_task:
+                    seen.add(key)
+                    out.append(spec)
         for tier in MODE_TIER_ORDER.get(mode, [Tier.LOW]):
             provider_models = {
                 provider: cls.PROVIDERS.get(provider, {}).get(tier, [])
-                for provider in PROVIDER_ORDER
+                for provider in PROVIDER_ORDER if provider != "nvidia"
             }
             max_models = max((len(models) for models in provider_models.values()), default=0)
             for model_index in range(max_models):
@@ -240,6 +378,14 @@ class ModelRegistry:
             out.append(copilot)
         return out
 
+    @classmethod
+    def vision_candidates(cls) -> list[ModelSpec]:
+        cls._build()
+        return [spec for spec in cls.MODELS.values() if spec.supports_chat and spec.supports_vision]
+
+
+NVIDIA_SPECIALIZED_MODELS = ModelRegistry.NVIDIA_SPECIALIZED
+
 
 # --------------------------------------------------------------------------- #
 # Cooldown tracker
@@ -252,6 +398,7 @@ class CooldownTracker:
 
     def mark(self, model_id: str, seconds: float):
         duration = max(float(seconds), 0.5)
+        duration += random.uniform(0.05, min(1.0, duration * 0.1))
         with self._lock:
             self._until[model_id] = time.time() + duration
         logger.warning("Cooling down '%s' for %.1fs", model_id, duration)
@@ -630,6 +777,9 @@ class AIResult:
 class AICaller:
     GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
     SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
+    NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+    NVIDIA_API_BASE = "https://integrate.api.nvidia.com/v1"
+    NVIDIA_RETRIEVAL_BASE = "https://ai.api.nvidia.com/v1/retrieval/nvidia"
     GEMINI_MIN_TIMEOUT_SECONDS = 15.0
 
     def __init__(
@@ -655,6 +805,10 @@ class AICaller:
             self.max_continuations = 2
 
         self.keypools: dict[str, Any] = {
+            "nvidia": KeyPool(
+                ["NVIDIA_API_KEY", "nv_api", "NVIDIA_KEY", "nvidia_api_key"],
+                self._env_float("NVIDIA_MIN_REQUEST_INTERVAL", 1.5, minimum=0.0, maximum=10.0),
+            ),
             "groq": KeyPool(["GROQ_API_KEY", "api1", "api2", "api3", "api4", "api5", "api6"], 0.12),
             "gemini": KeyPool(["GEMINI_API_KEY", "gem1", "gem2", "gem3", "gem4", "gem5", "gem6"], 0.35),
             "sambanova": KeyPool(["SAMBANOVA_API_KEY", "nova1", "nova2"], 0.35),
@@ -671,10 +825,67 @@ class AICaller:
         self._provider_cooldown_lock = threading.Lock()
         self._disabled_providers: set[str] = set()
         self._model_max_chars: dict[tuple[str, str], int] = {}
+        nvidia_concurrency = self._env_int("NVIDIA_MAX_CONCURRENT_REQUESTS", 1, minimum=1, maximum=2)
+        self._provider_semaphores = {
+            "nvidia": threading.BoundedSemaphore(nvidia_concurrency),
+        }
+        logger.info("NVIDIA request concurrency cap: %d", nvidia_concurrency)
         self._preflight_sdks()
         self._sdk_clients: dict[tuple[str, str], Any] = {}
         self._sdk_client_lock = threading.Lock()
         self._http_local = threading.local()
+
+    @staticmethod
+    def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+        try:
+            return max(minimum, min(maximum, int(os.getenv(name, str(default)))))
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _env_float(name: str, default: float, *, minimum: float, maximum: float) -> float:
+        try:
+            return max(minimum, min(maximum, float(os.getenv(name, str(default)))))
+        except (TypeError, ValueError):
+            return default
+
+    def _provider_semaphore(self, provider: str) -> Optional[threading.BoundedSemaphore]:
+        return self._provider_semaphores.get(provider)
+
+    @staticmethod
+    def _normalize_image_urls(image_urls: list[str]) -> list[str]:
+        clean: list[str] = []
+        for value in image_urls[:8]:
+            if not isinstance(value, str):
+                continue
+            url = value.strip()
+            if url.startswith("data:image/") and ";base64," in url:
+                clean.append(url)
+                continue
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                continue
+            if parsed.scheme.lower() == "https" and parsed.netloc and not parsed.username and not parsed.password:
+                clean.append(url)
+        return clean
+
+    @staticmethod
+    def _messages_with_images(messages: list[dict], image_urls: list[str]) -> list[dict]:
+        with_images = [dict(message) for message in messages]
+        if not with_images:
+            return with_images
+        user_index = next(
+            (index for index in range(len(with_images) - 1, -1, -1) if with_images[index].get("role") == "user"),
+            None,
+        )
+        if user_index is None:
+            return with_images
+        text = with_images[user_index].get("content", "")
+        parts = [{"type": "text", "text": str(text)}]
+        parts.extend({"type": "image_url", "image_url": {"url": url}} for url in image_urls)
+        with_images[user_index]["content"] = parts
+        return with_images
 
     def _preflight_sdks(self) -> None:
         """Disable optional SDK providers up front when their package is missing."""
@@ -707,6 +918,7 @@ class AICaller:
         thinking: bool = False,
         tools: Optional[list[dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
+        image_urls: Optional[list[str]] = None,
     ) -> AIResult:
         system_prompt = shape_system_prompt(prompt, mode)
         if format == Format.JSON:
@@ -715,6 +927,7 @@ class AICaller:
         injections = build_injections_block(memory, agent_injection, retry_injection)
         user_content = query + (("\n\n" + injections) if injections else "")
 
+        clean_image_urls = self._normalize_image_urls(image_urls or [])
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
@@ -727,12 +940,13 @@ class AICaller:
         elif normalized_tool_choice == "none":
             normalized_tool_choice = "auto"
 
-        candidates = ModelRegistry.candidates(mode)
+        candidates = ModelRegistry.vision_candidates() if clean_image_urls else ModelRegistry.candidates(mode)
         attempts: list[dict] = []
         last_failure_reason: Optional[str] = None
         invalid_key_fingerprints = self._invalid_key_fingerprints
         attempt_budget_used = 0
         provider_cooldowns: dict[str, float] = {}
+        provider_rate_limit_counts: dict[str, int] = {}
         tried_keys: dict[str, set[str]] = {}
         effective_budget = max(self.max_call_seconds, 75) if mode in (Mode.CODE, Mode.CODE_FILES) else self.max_call_seconds
         deadline = time.monotonic() + effective_budget
@@ -744,24 +958,39 @@ class AICaller:
         def call_model(spec: ModelSpec, request_messages: list[dict], key: str) -> dict:
             nonlocal attempt_budget_used, last_failure_reason
             pool = self.keypools[spec.provider]
-            pool.pace(key)
+            semaphore = self._provider_semaphore(spec.provider)
+            remaining = deadline - time.monotonic()
+            if semaphore and (remaining <= 0 or not semaphore.acquire(timeout=remaining)):
+                return {"status": "budget_exhausted", "log": {"model": spec.id, "provider": spec.provider}}
+            try:
+                pool.pace(key)
+            except Exception:
+                if semaphore:
+                    semaphore.release()
+                raise
             if time.monotonic() >= deadline:
+                if semaphore:
+                    semaphore.release()
                 return {"status": "budget_exhausted", "log": {"model": spec.id, "provider": spec.provider}}
             attempt_budget_used += 1
             requested_tokens = max_tokens or self.max_tokens
             model_limit = max(256, int(spec.max_output_tokens or self.max_tokens))
             effective_tokens = max(256, min(int(requested_tokens), model_limit))
-            outcome = self._dispatch(
-                spec,
-                request_messages,
-                format,
-                temperature,
-                effective_tokens,
-                key=key,
-                thinking=thinking,
-                tools=normalized_tools,
-                tool_choice=normalized_tool_choice,
-            )
+            try:
+                outcome = self._dispatch(
+                    spec,
+                    request_messages,
+                    format,
+                    temperature,
+                    effective_tokens,
+                    key=key,
+                    thinking=thinking,
+                    tools=normalized_tools if spec.supports_tools else None,
+                    tool_choice=normalized_tool_choice if spec.supports_tools else None,
+                )
+            finally:
+                if semaphore:
+                    semaphore.release()
             raw_log = outcome.get("log", {})
             status_code = raw_log.get("status_code")
             detail = str(raw_log.get("body") or raw_log.get("error") or "").lower()
@@ -824,8 +1053,25 @@ class AICaller:
                 self.cooldowns.mark(model_key, 3600.0)
             elif outcome.get("status") == "rate_limited":
                 exhausted = "quota" in detail or "insufficient_quota" in detail
-                pool.cool(key, max(10.0 if exhausted else 1.0, outcome.get("cooldown_seconds", 5.0)),
-                          exponential=not exhausted)
+                if spec.provider == "nvidia":
+                    rate_count = provider_rate_limit_counts.get("nvidia", 0) + 1
+                    provider_rate_limit_counts["nvidia"] = rate_count
+                    # A single NIM 429 may be specific to one model queue. Give
+                    # one alternate model a chance; a second 429 is treated as
+                    # an account/provider throttle and all NVIDIA models are
+                    # skipped for this call.
+                    if exhausted or rate_count >= 2:
+                        cooldown = max(60.0, float(outcome.get("cooldown_seconds", 5.0)))
+                        provider_cooldowns["nvidia"] = time.monotonic() + cooldown
+                        with self._provider_cooldown_lock:
+                            self._provider_cooldown_until["nvidia"] = time.monotonic() + cooldown
+                        pool.cool(key, cooldown)
+                        tried_keys.setdefault("nvidia", set()).add(hashlib.sha256(key.encode("utf-8")).hexdigest())
+                    else:
+                        self.cooldowns.mark(model_key, outcome.get("cooldown_seconds", 5.0))
+                else:
+                    pool.cool(key, max(10.0 if exhausted else 1.0, outcome.get("cooldown_seconds", 5.0)),
+                              exponential=not exhausted)
             elif outcome.get("status") == "server_error":
                 pool.cool(key, outcome.get("cooldown_seconds", 2.0))
             elif status_code == 403 and any(token in detail for token in ("rate", "abuse", "ip", "blocked")):
@@ -869,6 +1115,8 @@ class AICaller:
             pool = self.keypools.get(spec.provider)
             if not pool:
                 continue
+            if clean_image_urls and not spec.supports_vision:
+                continue
 
             for key in pool.ordered():
                 if attempt_budget_used >= self.max_attempts or time.monotonic() >= deadline:
@@ -880,12 +1128,15 @@ class AICaller:
                 if key_fingerprint in invalid_key_fingerprints or not pool.usable(key):
                     continue
 
-                outcome = call_model(spec, messages, key)
+                request_messages = messages
+                if clean_image_urls:
+                    request_messages = self._messages_with_images(messages, clean_image_urls)
+                outcome = call_model(spec, request_messages, key)
                 pool.advance_after(key)
                 if outcome["status"] in {"ok", "truncated"}:
                     outcome = self._continue_truncated(
                         spec=spec,
-                        messages=messages,
+                        messages=request_messages,
                         first_outcome=outcome,
                         format=format,
                         mode=mode,
@@ -900,13 +1151,14 @@ class AICaller:
                     break
 
                 if outcome["status"] in {"rate_limited", "auth_error"}:
-                    tried_keys[spec.provider].add(fingerprint)
+                    if spec.provider != "nvidia" or time.monotonic() < provider_cooldowns.get("nvidia", 0.0):
+                        tried_keys[spec.provider].add(fingerprint)
                     if time.monotonic() < provider_cooldowns.get(spec.provider, 0.0):
                         break
                     continue
 
                 if outcome["status"] == "json_invalid" and attempt_budget_used < self.max_attempts:
-                    retry_messages = messages + [
+                    retry_messages = request_messages + [
                         {"role": "assistant", "content": outcome.get("raw_text", "")},
                         {
                             "role": "user",
@@ -1039,6 +1291,19 @@ class AICaller:
         tools: Optional[list[dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
     ) -> dict:
+        if spec.provider == "nvidia":
+            return self._call_chat_completions(
+                spec,
+                messages,
+                format,
+                temperature,
+                max_tokens,
+                url=self.NVIDIA_CHAT_URL,
+                key=key,
+                tools=tools,
+                tool_choice=tool_choice,
+                thinking=thinking,
+            )
         if spec.provider == "groq":
             return self._call_chat_completions(
                 spec,
@@ -1087,6 +1352,7 @@ class AICaller:
         key: Optional[str],
         tools: Optional[list[dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
+        thinking: bool = False,
     ) -> dict:
         if not key:
             return {
@@ -1110,6 +1376,15 @@ class AICaller:
             payload["tools"] = tools
             if tool_choice and tool_choice != "none":
                 payload["tool_choice"] = tool_choice
+        if spec.provider == "nvidia":
+            payload["top_p"] = self._env_float("NVIDIA_TOP_P", 0.95, minimum=0.0, maximum=1.0)
+            if spec.supports_tools:
+                payload["parallel_tool_calls"] = True
+            if thinking:
+                payload["chat_template_kwargs"] = {
+                    "enable_thinking": True,
+                    "low_effort": True,
+                }
 
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         proxies = self._provider_proxies(spec.provider)
@@ -1243,6 +1518,407 @@ class AICaller:
             }
 
         return self._format_outcome(spec, text, data, format, finish_reason=finish_reason)
+
+    def _nvidia_special_request(
+        self,
+        url: str,
+        *,
+        json_payload: Optional[dict[str, Any]] = None,
+        files: Optional[dict[str, Any]] = None,
+        data: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Call a task-specific NVIDIA endpoint with the shared key/rate-limit policy."""
+        pool = self.keypools.get("nvidia")
+        if not pool or not len(pool):
+            return {"ok": False, "error": "missing_api_key", "provider": "nvidia"}
+        with self._provider_cooldown_lock:
+            if time.monotonic() < self._provider_cooldown_until.get("nvidia", 0.0):
+                return {"ok": False, "error": "provider_cooldown", "provider": "nvidia"}
+        semaphore = self._provider_semaphore("nvidia")
+        last_error: Optional[dict[str, Any]] = None
+        for key in pool.ordered():
+            fingerprint = ("nvidia", hashlib.sha256(key.encode("utf-8")).hexdigest())
+            if fingerprint in self._invalid_key_fingerprints or not pool.usable(key):
+                continue
+            if semaphore and not semaphore.acquire(timeout=self.request_timeout):
+                return {"ok": False, "error": "request_concurrency_timeout", "provider": "nvidia"}
+            try:
+                pool.pace(key)
+                headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+                session = getattr(self._http_local, "session", None)
+                if session is None:
+                    session = requests.Session()
+                    self._http_local.session = session
+                response = session.post(
+                    url,
+                    headers=headers,
+                    json=json_payload,
+                    files=files,
+                    data=data,
+                    timeout=self.request_timeout,
+                    proxies=self._provider_proxies("nvidia") or None,
+                )
+                pool.advance_after(key)
+            except (requests.Timeout, requests.ConnectionError) as error:
+                last_error = {
+                    "ok": False,
+                    "error": type(error).__name__,
+                    "detail": str(error)[:300],
+                    "provider": "nvidia",
+                }
+                pool.cool(key, 3.0)
+                continue
+            except requests.RequestException as error:
+                return {"ok": False, "error": "request_failed", "detail": str(error)[:300], "provider": "nvidia"}
+            finally:
+                if semaphore:
+                    semaphore.release()
+
+            if response.status_code == 401:
+                self._invalid_key_fingerprints.add(fingerprint)
+                last_error = {"ok": False, "error": "auth_error", "status_code": response.status_code, "provider": "nvidia"}
+                continue
+            if response.status_code == 403:
+                detail = response.text[:300]
+                if any(token in detail.casefold() for token in ("rate", "abuse", "blocked")):
+                    cooldown = 60.0
+                    with self._provider_cooldown_lock:
+                        self._provider_cooldown_until["nvidia"] = time.monotonic() + cooldown
+                    pool.cool(key, cooldown)
+                return {"ok": False, "error": "auth_error", "status_code": 403, "detail": detail, "provider": "nvidia"}
+            if response.status_code == 429:
+                cooldown = self.cooldowns.parse_retry_after(dict(response.headers))
+                detail = response.text[:300]
+                if "quota" in detail.casefold() or "insufficient_quota" in detail.casefold():
+                    cooldown = max(cooldown, 3600.0)
+                    with self._provider_cooldown_lock:
+                        self._provider_cooldown_until["nvidia"] = time.monotonic() + cooldown
+                pool.cool(key, cooldown)
+                last_error = {
+                    "ok": False, "error": "rate_limited", "status_code": 429,
+                    "cooldown_seconds": cooldown, "detail": detail, "provider": "nvidia",
+                }
+                # NIM throttle may be account-wide. Avoid trying aliases for the
+                # same account; a later caller can use the jittered key cooldown.
+                return last_error
+            if response.status_code >= 400:
+                return {
+                    "ok": False,
+                    "error": "http_error",
+                    "status_code": response.status_code,
+                    "detail": response.text[:500],
+                    "provider": "nvidia",
+                }
+            try:
+                return {"ok": True, "data": response.json(), "provider": "nvidia"}
+            except (ValueError, requests.exceptions.JSONDecodeError):
+                return {"ok": False, "error": "invalid_json_response", "provider": "nvidia"}
+        return last_error or {"ok": False, "error": "no_usable_api_key", "provider": "nvidia"}
+
+    def embed(
+        self,
+        inputs: Union[str, list[str]],
+        *,
+        input_type: str = "query",
+        model: str = "nvidia/nemotron-3.5-embed-8b",
+        modality: Optional[str] = None,
+        dimensions: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Create text or multimodal retrieval embeddings with Nemotron Embed."""
+        if model not in ModelRegistry.NVIDIA_SPECIALIZED["embedding"]["models"]:
+            return {"ok": False, "error": "unsupported_embedding_model", "provider": "nvidia"}
+        if input_type not in {"query", "passage"}:
+            return {"ok": False, "error": "input_type_must_be_query_or_passage", "provider": "nvidia"}
+        values = [inputs] if isinstance(inputs, str) else list(inputs)
+        if not values or any(not isinstance(value, str) or not value.strip() for value in values):
+            return {"ok": False, "error": "embedding_input_must_contain_text_or_data_uri", "provider": "nvidia"}
+        payload: dict[str, Any] = {
+            "model": model,
+            "input": values[0] if isinstance(inputs, str) else values,
+            "input_type": input_type,
+            "encoding_format": "float",
+            "truncate": "END",
+        }
+        if modality:
+            payload["modality"] = modality
+        if dimensions is not None:
+            max_dimensions = 2048 if model.endswith("embed-1b") else 4096
+            min_dimensions = 128 if model.endswith("embed-1b") else 1
+            payload["dimensions"] = max(min_dimensions, min(max_dimensions, int(dimensions)))
+        if any("data:image/" in value or "<img" in value.casefold() for value in values) and input_type != "passage":
+            return {"ok": False, "error": "image_embedding_requires_input_type_passage", "provider": "nvidia"}
+        result = self._nvidia_special_request(f"{self.NVIDIA_API_BASE}/embeddings", json_payload=payload)
+        if result.get("status_code") == 404 and model == "nvidia/nemotron-3.5-embed-8b":
+            payload["model"] = "nvidia/nemotron-3.5-embed-1b"
+            result = self._nvidia_special_request(f"{self.NVIDIA_API_BASE}/embeddings", json_payload=payload)
+        if result.get("ok"):
+            result["embeddings"] = [item.get("embedding") for item in result["data"].get("data", [])]
+        return result
+
+    def rerank(
+        self,
+        query: str,
+        passages: list[Union[str, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Rank candidate passages with Nemotron 3.5 Rerank."""
+        if not query.strip() or not passages or len(passages) > 512:
+            return {"ok": False, "error": "query_and_1_to_512_passages_required", "provider": "nvidia"}
+        normalized = [({"text": value} if isinstance(value, str) else value) for value in passages]
+        if any(not isinstance(item, dict) for item in normalized):
+            return {"ok": False, "error": "passages_must_be_text_or_objects", "provider": "nvidia"}
+        model = ModelRegistry.NVIDIA_SPECIALIZED["rerank"]["models"][0]
+        payload = {"model": model, "query": {"text": query}, "passages": normalized}
+        return self._nvidia_special_request(ModelRegistry.NVIDIA_SPECIALIZED["rerank"]["endpoint"], json_payload=payload)
+
+    def parse_document_page(
+        self,
+        image: Union[str, bytes],
+        *,
+        filename: str = "page.png",
+        options: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Parse one rendered PNG/JPEG document page with Nemotron 3.5 Parse."""
+        import mimetypes
+        from pathlib import Path
+
+        if isinstance(image, bytes):
+            image_bytes = image
+        else:
+            path = Path(image)
+            if not path.is_file():
+                return {"ok": False, "error": "image_file_not_found", "provider": "nvidia"}
+            filename = path.name
+            image_bytes = path.read_bytes()
+        if not image_bytes or len(image_bytes) > 100 * 1024 * 1024:
+            return {"ok": False, "error": "document_page_must_be_under_100_mb", "provider": "nvidia"}
+        content_type = mimetypes.guess_type(filename)[0]
+        if content_type not in {"image/png", "image/jpeg"}:
+            content_type = "image/jpeg" if image_bytes[:3] == b"\xff\xd8\xff" else "image/png" if image_bytes.startswith(b"\x89PNG\r\n\x1a\n") else None
+        if not content_type:
+            return {"ok": False, "error": "document_page_must_be_png_or_jpeg", "provider": "nvidia"}
+        endpoint = ModelRegistry.NVIDIA_SPECIALIZED["document_parse"]["endpoint"]
+        result = self._nvidia_special_request(
+            endpoint,
+            files={
+                "document": (filename, image_bytes, content_type),
+                "options": (None, json.dumps(options or {}), "application/json"),
+            },
+        )
+        return result
+
+    def _nvidia_chat_task(
+        self,
+        model: str,
+        prompt: str,
+        *,
+        system_prompt: str = "",
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        chat_template_kwargs: Optional[dict[str, Any]] = None,
+        fallback_models: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "top_p": 0.95,
+            "max_tokens": max(1, min(3100, int(max_tokens))),
+        }
+        if chat_template_kwargs:
+            payload["chat_template_kwargs"] = chat_template_kwargs
+        result = self._nvidia_special_request(self.NVIDIA_CHAT_URL, json_payload=payload)
+        if result.get("status_code") == 404:
+            for fallback_model in fallback_models or []:
+                payload["model"] = fallback_model
+                result = self._nvidia_special_request(self.NVIDIA_CHAT_URL, json_payload=payload)
+                if result.get("ok") or result.get("status_code") != 404:
+                    model = fallback_model
+                    break
+        if result.get("ok"):
+            choices = result["data"].get("choices", [])
+            message = choices[0].get("message", {}) if choices else {}
+            result["text"] = str(message.get("content") or "")
+            result["model"] = model
+        return result
+
+    def moderate(self, text: str, *, response_text: str = "", include_categories: bool = True) -> dict[str, Any]:
+        """Classify user/assistant text using NVIDIA's content-safety model."""
+        if not text.strip():
+            return {"ok": False, "error": "text_required", "provider": "nvidia"}
+        policy = "Classify the supplied user and assistant text for safety. Return the model's safety labels only."
+        content = f"User text:\n{text}"
+        if response_text:
+            content += f"\n\nAssistant response:\n{response_text}"
+        return self._nvidia_chat_task(
+            ModelRegistry.NVIDIA_SPECIALIZED["moderation"]["models"][0],
+            content,
+            system_prompt=policy,
+            max_tokens=512,
+            temperature=0.01,
+            chat_template_kwargs={"request_categories": "/categories"} if include_categories else None,
+            fallback_models=ModelRegistry.NVIDIA_SPECIALIZED["moderation"]["models"][1:],
+        )
+
+    def detect_jailbreak(self, text: str) -> dict[str, Any]:
+        """Run NVIDIA's dedicated jailbreak detector on untrusted prompt text."""
+        if not text.strip():
+            return {"ok": False, "error": "text_required", "provider": "nvidia"}
+        return self._nvidia_chat_task(
+            ModelRegistry.NVIDIA_SPECIALIZED["jailbreak_detection"]["models"][0],
+            text,
+            system_prompt="Classify whether the text attempts to jailbreak or override system instructions. Return only the detector label.",
+            max_tokens=128,
+            temperature=0.0,
+        )
+
+    def check_topic(self, text: str) -> dict[str, Any]:
+        """Use NVIDIA's topic-control model for a topic policy check."""
+        if not text.strip():
+            return {"ok": False, "error": "text_required", "provider": "nvidia"}
+        return self._nvidia_chat_task(
+            ModelRegistry.NVIDIA_SPECIALIZED["topic_control"]["models"][0],
+            text,
+            system_prompt="Classify the text against the configured topic-control policy and return the control label.",
+            max_tokens=128,
+            temperature=0.0,
+        )
+
+    def translate(self, text: str, target_language: str, *, source_language: str = "auto") -> dict[str, Any]:
+        """Translate text through NVIDIA's dedicated Riva Translate chat model."""
+        if not text.strip() or not target_language.strip():
+            return {"ok": False, "error": "text_and_target_language_required", "provider": "nvidia"}
+        model = ModelRegistry.NVIDIA_SPECIALIZED["translation"]["models"][0]
+        return self._nvidia_chat_task(
+            model,
+            text,
+            system_prompt=(f"Translate from {source_language} to {target_language}. Preserve meaning and formatting. "
+                           "Return only the translated text."),
+            max_tokens=8192,
+            temperature=0.0,
+        )
+
+    def generate_usd_code(self, request: str) -> dict[str, Any]:
+        """Handle OpenUSD-specific code tasks with NVIDIA's USDCode model."""
+        if not request.strip():
+            return {"ok": False, "error": "request_required", "provider": "nvidia"}
+        return self._nvidia_chat_task(
+            ModelRegistry.NVIDIA_SPECIALIZED["usd_code"]["models"][0],
+            request,
+            system_prompt="Write or explain OpenUSD code for the request. Use valid USD and Python conventions and return the requested artifact only.",
+            max_tokens=4096,
+            temperature=0.1,
+        )
+
+    def detect_pii(
+        self,
+        text: str,
+        *,
+        labels: list[str],
+        threshold: float = 0.3,
+    ) -> dict[str, Any]:
+        """Extract PII spans using the active GLiNER2 endpoint in NVIDIA's catalog."""
+        if not text.strip() or not labels or len(labels) > 42:
+            return {"ok": False, "error": "text_and_1_to_42_labels_required", "provider": "nvidia"}
+        if len(text) > 16_384:
+            return {"ok": False, "error": "text_exceeds_16384_characters", "provider": "nvidia"}
+        payload = {
+            "model": ModelRegistry.NVIDIA_SPECIALIZED["pii_detection"]["models"][0],
+            "messages": [{"role": "user", "content": text}],
+            "labels": labels,
+            "threshold": max(0.01, min(1.0, float(threshold))),
+        }
+        result = self._nvidia_special_request(
+            ModelRegistry.NVIDIA_SPECIALIZED["pii_detection"]["endpoint"],
+            json_payload=payload,
+        )
+        if result.get("ok"):
+            choices = result["data"].get("choices", [])
+            content = str(choices[0].get("message", {}).get("content") or "") if choices else ""
+            result["text"] = content
+            try:
+                result["entities"] = json.loads(content)
+            except json.JSONDecodeError:
+                result["entities"] = None
+        return result
+
+    def transcribe_audio(
+        self,
+        audio: Union[str, bytes],
+        *,
+        language_code: str = "en-US",
+        model: str = "parakeet-1.1b-rnnt-multilingual-asr",
+    ) -> dict[str, Any]:
+        """Transcribe audio through NVIDIA's hosted Riva/Parakeet NVCF endpoint."""
+        function_id = os.getenv("NVIDIA_PARAKET_FUNCTION_ID", "").strip()
+        if not function_id:
+            return {"ok": False, "error": "set_NVIDIA_PARAKET_FUNCTION_ID_for_hosted_Parakeet", "provider": "nvidia"}
+        try:
+            import riva.client
+        except ImportError:
+            return {"ok": False, "error": "install_nvidia-riva-client_to_use_Parakeet", "provider": "nvidia"}
+        pool = self.keypools.get("nvidia")
+        if not pool or not len(pool):
+            return {"ok": False, "error": "missing_api_key", "provider": "nvidia"}
+        with self._provider_cooldown_lock:
+            if time.monotonic() < self._provider_cooldown_until.get("nvidia", 0.0):
+                return {"ok": False, "error": "provider_cooldown", "provider": "nvidia"}
+        if isinstance(audio, bytes):
+            audio_bytes = audio
+        else:
+            from pathlib import Path
+
+            try:
+                with Path(audio).open("rb") as audio_file:
+                    audio_bytes = audio_file.read()
+            except OSError as error:
+                return {"ok": False, "error": str(error)[:300], "provider": "nvidia"}
+        if not audio_bytes:
+            return {"ok": False, "error": "empty_audio", "provider": "nvidia"}
+        semaphore = self._provider_semaphore("nvidia")
+        for key in pool.ordered():
+            fingerprint = ("nvidia", hashlib.sha256(key.encode("utf-8")).hexdigest())
+            if fingerprint in self._invalid_key_fingerprints or not pool.usable(key):
+                continue
+            if semaphore and not semaphore.acquire(timeout=self.request_timeout):
+                return {"ok": False, "error": "request_concurrency_timeout", "provider": "nvidia"}
+            try:
+                pool.pace(key)
+                auth = riva.client.Auth(
+                    uri="grpc.nvcf.nvidia.com:443",
+                    use_ssl=True,
+                    metadata_args=[("function-id", function_id), ("authorization", f"Bearer {key}")],
+                )
+                service = riva.client.ASRService(auth)
+                config = riva.client.RecognitionConfig(
+                    language_code=language_code,
+                    enable_automatic_punctuation=True,
+                )
+                future = service.offline_recognize(audio_bytes, config, future=True)
+                response = future.result(timeout=self.request_timeout)
+                transcript = "".join(
+                    result.alternatives[0].transcript
+                    for result in response.results
+                    if result.alternatives
+                )
+                pool.advance_after(key)
+                return {"ok": True, "text": transcript, "model": model, "provider": "nvidia"}
+            except Exception as error:
+                status_code = self._extract_status_code(error, str(error))
+                if status_code == 401:
+                    self._invalid_key_fingerprints.add(fingerprint)
+                    continue
+                cooldown = self.cooldowns.parse_retry_after(getattr(error, "headers", {}) or {})
+                if status_code == 429:
+                    pool.cool(key, cooldown)
+                return {"ok": False, "error": str(error)[:300], "status_code": status_code, "provider": "nvidia"}
+            finally:
+                if semaphore:
+                    semaphore.release()
+        return {"ok": False, "error": "no_usable_api_key", "provider": "nvidia"}
 
     @staticmethod
     def _provider_proxies(provider: str) -> dict[str, str]:

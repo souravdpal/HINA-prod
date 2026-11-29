@@ -2688,7 +2688,7 @@ def main() -> None:
     if not _has_any_provider_key():
         raise RuntimeError(
             "No provider credentials found. Configure Groq, Gemini, SambaNova, "
-            "Cerebras, or Copilot keys in the environment or .env file."
+            "Cerebras, NVIDIA, or Copilot keys in the environment or .env file."
         )
     _boot_workplace_container()
     asyncio.run(bridge.serve(

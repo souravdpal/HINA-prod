@@ -49,6 +49,11 @@ def load_env_files() -> None:
     if groq_value and not os.getenv("api1"):
         os.environ["api1"] = groq_value
 
+    nvidia_value = os.getenv("NVIDIA_API_KEY") or os.getenv("nv_api") or os.getenv("NVIDIA_KEY")
+    if nvidia_value:
+        os.environ.setdefault("NVIDIA_API_KEY", nvidia_value)
+        os.environ.setdefault("nv_api", nvidia_value)
+
     github_token = (
         os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN")
         or os.getenv("GITHUB_TOKEN")
