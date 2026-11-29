@@ -23,14 +23,19 @@ _TASK_CONTINUATION_RE = re.compile(
     r"^\s*(?:please\s+)?(?:use\s+(?:the\s+)?(?:html|live|preview|canvas)(?:\s+(?:live|preview|now))?|"
     r"make\s+(?:it|that|this)\s+(?:live|interactive)|use\s+(?:it|that|this)\s+live|"
     r"fix\s+(?:it|that|this)|try\s+again|do\s+(?:it|that)|finish\s+(?:it|that)|"
-    r"continue\s+(?:it|that|this)|complete\s+(?:it|that|this))\s*[.!?]*\s*$",
+    r"continue\s+(?:it|that|this)|complete\s+(?:it|that|this)|"
+    r"yes(?:,?\s*(?:please|do\s+it|go\s+ahead|summarize|read\s+it))?|go\s+ahead|do\s+it)\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
 _FILE_FOLLOWUP_RE = re.compile(
     r"^\s*(?:please\s+)?(?:"
     r"(?:what(?:'s|\s+is)\s+(?:in|inside)\s+(?:the\s+|that\s+|this\s+)?(?:zip|md|pdf|file|doc|document|archive|folder|it|that))|"
-    r"(?:(?:read|open|extract|inspect|show|summari[sz]e|explain)\s+(?:the\s+|that\s+|this\s+)?(?:zip|md|pdf|file|doc|document|archive|it|that)(?:\s+(?:inside|content|contents))?)"
+    r"(?:(?:read|open|extract|inspect|show|summari[sz]e|explain|analy[sz]e|review|list)\s+(?:the\s+|that\s+|this\s+)?(?:zip|md|pdf|file|doc|document|archive|checklist|main\s+sections|unchecked\s+items|it|that|this)(?:\s+(?:inside|content|contents))?)"
     r")\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+_FILENAME_RE = re.compile(
+    r"\b[\w.-]+\.(?:txt|md|pdf|zip|docx?|xlsx?|pptx?|csv|json|py|js|ts|tsx|jsx|html?|css|ya?ml|sql|sh)\b",
     re.IGNORECASE,
 )
 _SUBJECT_RE = re.compile(r"\b(?:about|on|for|of|regarding)\s+(.+)$", re.IGNORECASE)
@@ -77,9 +82,6 @@ def resolve_contextual_followup(text: str, recent: list[dict[str, Any]]) -> dict
     )
     if not latest:
         return {"matched": False, "request": text, "context": {}, "status": ""}
-    # Follow-up chains such as "search online" -> "more details" should keep
-    # pointing at the last substantive request instead of making "search online"
-    # itself the next search topic.
     root = next((
         item for item in reversed(recent)
         if isinstance(item, dict)
@@ -89,6 +91,9 @@ def resolve_contextual_followup(text: str, recent: list[dict[str, Any]]) -> dict
     root_request = str(root.get("user_text") or "").strip()
     topic = _topic_from_turn(root_request)
     answer = str(latest.get("assistant_text") or "").strip()
+    referenced_files = list(dict.fromkeys(
+        _FILENAME_RE.findall(f"{root_request}\n{answer}")
+    ))[:6]
     fmt_match = _FILE_FORMAT_RE.search(text)
     target_format = (fmt_match.group(1).lower() if fmt_match else "").replace("document", "pdf")
     if not topic and not answer:
@@ -101,8 +106,10 @@ def resolve_contextual_followup(text: str, recent: list[dict[str, Any]]) -> dict
         "previous_user_request": root_request[:1000],
         "previous_answer": answer[:5_000],
         "previous_date": str(root.get("date") or ""),
+        "referenced_files": referenced_files,
     }
     topic_label = topic or "the recent conversation"
+    files_note = f" Referenced files from recent turn: {', '.join(referenced_files)}." if referenced_files else ""
     if _WEB_FOLLOWUP_RE.fullmatch(text or ""):
         instruction = (
             f"Search the web for current, reliable information about {topic_label}. "
@@ -110,18 +117,16 @@ def resolve_contextual_followup(text: str, recent: list[dict[str, Any]]) -> dict
         )
     elif _FILE_FOLLOWUP_RE.fullmatch(text or ""):
         instruction = (
-            f"The user is asking about a file or archive from the previous turn ({topic_label}): {text.strip()}. "
-            "Use file-tools (such as read_any_file or read_pdf) on the exact filename mentioned in the previous turn "
-            "(or inspect/read the archive member if it is inside a ZIP)."
+            f"Fulfill the user's request about the file or topic from the previous turn ({topic_label}): {text.strip()}.{files_note} "
+            "Use file-tools (read_any_file or read_pdf) directly on any referenced file before answering—do NOT ask the user to re-upload or tell you to read it, and do NOT run web_search for a local file."
         )
     elif _TASK_CONTINUATION_RE.fullmatch(text or ""):
         instruction = (
-            f"Continue the user's previous task about {topic_label} and fulfill this follow-up: {text.strip()}. "
-            "Re-read the original user request; the previous assistant response may have misunderstood the task or been inaccurate. "
-            "Treat it as context only, then fulfill the benign task directly instead of returning only raw code or a promise."
+            f"Continue the user's previous task about {topic_label} and fulfill this follow-up: {text.strip()}.{files_note} "
+            "If a file was referenced or staged, read it directly with read_any_file / read_pdf before answering."
         )
     else:
-        instruction = f"Fulfill the user's follow-up: {text.strip()} Use the recent conversation topic: {topic_label}."
+        instruction = f"Fulfill the user's follow-up: {text.strip()} Use the recent conversation topic: {topic_label}.{files_note}"
     resolved = (
         f"{instruction}\n"
         f"Previous substantive user request: {context['previous_user_request']}\n"

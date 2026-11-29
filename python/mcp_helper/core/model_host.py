@@ -103,6 +103,7 @@ _TURN_RESOLVED_REQUEST: ContextVar[str] = ContextVar("hina_turn_resolved_request
 _TURN_CONTEXT_DETAILS: ContextVar[Dict[str, Any]] = ContextVar("hina_turn_context_details", default={})
 _TURN_THINKING: ContextVar[bool] = ContextVar("hina_turn_thinking", default=False)
 _TURN_ATTACHMENTS: ContextVar[List[str]] = ContextVar("hina_turn_attachments", default=[])
+_TURN_SESSION_FILES: ContextVar[List[str]] = ContextVar("hina_turn_session_files", default=[])
 _bridge_emit = bridge.emit
 
 
@@ -146,6 +147,11 @@ OUTPUT_DIR = BASE_DIR / "outputs"
 
 TURN_STATE_DIR = HERE / "data" / "turn_state"
 
+_TRIVIAL_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|yo|sup|good\s+(?:morning|afternoon|evening)|ok|okay|thanks?|thank\s+you|bye|goodbye)\s*[!.]*\s*$",
+    re.IGNORECASE,
+)
+
 
 def _remove_unverified_output(filename: str) -> None:
     if not filename:
@@ -178,8 +184,6 @@ def _docker_ledger(observations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-
-
 def _load_turn_state(session_id: str) -> Dict[str, Any]:
     try:
         safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "-", (session_id or "default")).strip("-")[:48] or "default"
@@ -190,6 +194,7 @@ def _load_turn_state(session_id: str) -> Dict[str, Any]:
     except Exception:
         pass
     return {}
+
 
 def _save_turn_state(session_id: str, payload: Dict[str, Any]) -> None:
     try:
@@ -203,7 +208,6 @@ def _save_turn_state(session_id: str, payload: Dict[str, Any]) -> None:
         logger.debug("Could not persist turn_state JSON", exc_info=True)
 
 
-
 async def _announce_skill_read(skill: Any) -> None:
     if not skill:
         return
@@ -213,6 +217,7 @@ async def _announce_skill_read(skill: Any) -> None:
         "summary": f"Read the {skill.label} skill playbook.",
         "args": {"goal": skill.goal, "required_tools": list(skill.required_tools)},
     }})
+
 
 UI_UX_PROTOCOL = """
 ## How to Format Responses & UI Payloads (`ui_send`)
@@ -225,8 +230,6 @@ UI_UX_PROTOCOL = """
 5. **Single final emission:** Call `ui_send(..., done=True)` once your answer is ready. Avoid sending redundant duplicate status/text updates.
 6. **Avoid duplicate tool cards:** `web_search` and `read_website` report their own activity. Do not send `ui_send(tool=...)` for these tools; show their returned results directly.
 """.strip()
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -278,15 +281,6 @@ LOCAL_TOOL_SCHEMAS: List[Dict[str, Any]] = [{
         "required": ["title", "content"],
     },
 }]
-
-
-# ---------------------------------------------------------------------------
-# 3. Payload, sanitizer & tool-call helpers
-# ---------------------------------------------------------------------------
-
-
-
-
 
 
 from core.music import (  # noqa: E402
@@ -353,7 +347,6 @@ async def _run_direct_mcp_turn(
         async with AsyncExitStack() as stack:
             _, server_stack, session, listed = await _connect_mcp_server(server_name, params)
             stack.push_async_exit(server_stack.__aexit__)
-            # Skip synthetic read_skill/bind_mcp_tools cards on direct @ commands.
             if not any(tool.name == tool_name for tool in listed.tools):
                 raise RuntimeError(f"Tool '{tool_name}' is not available on {display_name}.")
             result = await asyncio.wait_for(
@@ -570,22 +563,6 @@ async def _run_research_file_turn(query: str, user_text: str = "") -> None:
     )
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _friendly_ai_failure(error: Any) -> str:
     detail = str(error or "").lower()
     if (
@@ -624,9 +601,8 @@ async def _call_registry_async(
     if skill_context and "ACTIVE SKILL & MCP PLAYBOOK" not in prompt:
         prompt = f"{prompt}\n\n{skill_context}"
     memory_context = _TURN_MEMORY_CONTEXT.get()
-    context_details = _TURN_CONTEXT_DETAILS.get()
-    if memory_context and context_details.get("source") != "recent_turn":
-        query = f"Relevant conversation context (use only if it helps; current request takes priority):\n{memory_context}\n\nCurrent request/data:\n{query}"
+    if memory_context:
+        query = f"Relevant conversation & memory context (use to resolve references and recall prior facts/files):\n{memory_context}\n\nCurrent request/data:\n{query}"
     thinking_on = _TURN_THINKING.get()
     effective_mode = mode
     if thinking_on and fmt == Format.TEXT and mode in {Mode.HUMAN, Mode.SUMMARIZER, Mode.AGENT}:
@@ -730,14 +706,6 @@ async def _generate_document_content(user_request: str, title: str, *, repair_no
     return content, ""
 
 
-
-
-
-
-
-
-
-
 async def _verify_created_file(
     file_session: Optional[ClientSession],
     filename: str,
@@ -827,8 +795,6 @@ async def _verify_created_file(
     if not verified and verification.ok:
         parsed = JSONSanitizer.extract_and_parse(verification.text)
         verified = parsed if isinstance(parsed, dict) else None
-    # If providers are temporarily unavailable, the independent format and text checks
-    # still prevent empty, truncated, or internal-control output from being presented.
     if isinstance(verified, dict) and verified.get("passed") is False:
         return {
             "ok": False,
@@ -839,20 +805,6 @@ async def _verify_created_file(
     if contains_internal_tool_markup(extracted) or _looks_like_generation_refusal(extracted):
         return {"ok": False, "reason": "The saved PDF contains control text instead of document content.", "repair_note": "Remove any tool instructions or refusal text and write the requested document."}
     return {"ok": True, "reason": "The saved PDF passed format, readability, and content checks.", "extracted_text": extracted[:6500]}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 async def _create_research_pdf(
@@ -1286,6 +1238,7 @@ async def _synthesize_and_emit(
         done=True,
     )
 
+
 async def _run_planned_agent_turn(
     user_text: str,
     tool_schemas: List[Dict[str, Any]],
@@ -1306,6 +1259,7 @@ async def _run_planned_agent_turn(
     discussion_query = infer_discussion_research_query(user_text)
     agent_request = _TURN_RESOLVED_REQUEST.get() or user_text
     context_details = _TURN_CONTEXT_DETAILS.get()
+    session_files = _TURN_SESSION_FILES.get()
     context_discussion_query = (
         infer_discussion_research_query(str(context_details.get("previous_user_request") or ""))
         if context_details.get("source") == "recent_turn" else None
@@ -1325,7 +1279,7 @@ async def _run_planned_agent_turn(
     manifest = build_capability_manifest(entries, tool_schemas, tool_to_server, connection_errors)
     capability_summary = get_capabilities_summary(manifest)
 
-    if not _tool_request_needs_planning(user_text) and not _TURN_THINKING.get():
+    if not schemas:
         direct = await _call_registry_async(
             prompt=(
                 "You are Hina, a helpful assistant in a chat app. Answer the user's message directly "
@@ -1340,10 +1294,7 @@ async def _run_planned_agent_turn(
         )
         _log_ai_failure(direct, "direct response")
         human_answer = _clean_model_answer(direct.text) if direct.ok else ""
-        if human_answer:
-            await bridge.emit(text=human_answer, done=True)
-        else:
-            await bridge.emit(text=_friendly_ai_failure(direct.error), done=True)
+        await bridge.emit(text=human_answer or _friendly_ai_failure(direct.error), done=True)
         return
 
     catalog = []
@@ -1364,7 +1315,7 @@ async def _run_planned_agent_turn(
             "required": params.get("required", []),
         })
 
-    await bridge.emit(status="Planning the steps…", icon="Brain")
+    await bridge.emit(status="Thinking & planning…", icon="Brain")
     is_file_request = _is_file_tool_request(user_text)
     generates_code_source = bool(re.search(
         r"\b(?:html|webpage|website|\.py|\.js|\.jsx|\.ts|\.tsx|\.css|\.json|\.sql|\.xml|\.yaml|\.yml)\b",
@@ -1374,9 +1325,12 @@ async def _run_planned_agent_turn(
     creates_file_content = is_file_request and not pdf_query and not generates_code_source and bool(
         re.search(r"\b(?:create|make|write|save|generate|export|build|design)\b", user_text, re.I)
     )
+    planner_input = agent_request
+    if session_files:
+        planner_input = f"{planner_input}\n[Session files available in outputs/ or /workspace/: {', '.join(session_files)}]"
     plan_result = await _call_registry_async(
         prompt=_planner_prompt(catalog, skill_context + ("\n\nConnected capabilities:\n" + capability_summary if capability_summary else "")),
-        query=agent_request,
+        query=planner_input,
         mode=Mode.COMMAND,
         fmt=Format.JSON,
         json_schema_hint=PLAN_SCHEMA,
@@ -1400,7 +1354,7 @@ async def _run_planned_agent_turn(
         max_steps=MAX_PLANNED_TOOL_CALLS,
     )
     steps = normalized_plan["steps"]
-    if not any(step.get("tool") for step in steps) and fallback_steps:
+    if not any(step.get("tool") for step in steps) and fallback_steps and _tool_request_needs_planning(user_text):
         normalized_plan, fallback_issues = validate_agent_plan(
             {"task_summary": "Complete the user's requested task.", "inferred_context": context_details, "steps": fallback_steps},
             schemas,
@@ -1477,6 +1431,24 @@ async def _run_planned_agent_turn(
             "output_key": str(step.get("output_key") or f"step_{len(valid_steps) + 1}_result"),
             "status": "pending",
         })
+
+    if not valid_steps and plan_result.ok and isinstance(plan_data, dict):
+        # The planner intentionally chose no tools and can answer directly using context/memory.
+        direct = await _call_registry_async(
+            prompt=(
+                "You are Hina, a helpful assistant in a chat app. Answer the user's message directly "
+                "in clear, natural Markdown using the provided conversation and memory context. "
+                "Do not output JSON, tool-call markup, or internal status text."
+            ),
+            query=planner_input,
+            mode=Mode.HUMAN,
+            fmt=Format.TEXT,
+            max_tokens=1500,
+        )
+        _log_ai_failure(direct, "direct response after empty plan")
+        human_answer = _clean_model_answer(direct.text) if direct.ok else ""
+        await bridge.emit(text=human_answer or _friendly_ai_failure(direct.error), done=True)
+        return
 
     represented_tools = {step["tool"] for step in valid_steps}
     validated_fallbacks, _ = validate_agent_plan(
@@ -2247,76 +2219,91 @@ async def _run_planned_agent_turn(
                 observations.append(step_obs)
 
     critic_review: Dict[str, Any] = {"passed": True, "reason": "Skipped"}
-    wants_critique = bool(
-        _TURN_THINKING.get()
-        or _TURN_ATTACHMENTS.get()
-        or re.search(r"\b(?:critique|debug|fix|verify|check|audit|review)\b", user_text, re.I)
-    )
-    if not bridge.cancelled and observations and wants_critique:
-        await bridge.emit(status="Critiquing execution against your intent…", icon="Check")
-        critic_res = await _call_registry_async(
-            prompt=(
-                "You are Hina's post-execution critic. Compare the user's request against the tool observations. "
-                "Check if the user's actual intent was fulfilled (e.g., if a file was supposed to be fixed, tested with exit_code 0, "
-                "and exported via docker_export_file, verify all of those happened). "
-                'Return ONLY JSON: {"passed": bool, "reason": str, "followup_tool": str|null, "followup_args": object}.'
-            ),
-            query=json.dumps({
-                "user_request": agent_request[:3000],
-                "attachments": _TURN_ATTACHMENTS.get(),
-                "observations": observations[-8:],
-                "docker_ledger": _docker_ledger(observations)[-8:],
-                "available_tools": sorted(available_tools),
-            }, ensure_ascii=False, default=str),
-            mode=Mode.SUMMARIZER,
-            fmt=Format.JSON,
-            json_schema_hint={
-                "type": "object",
-                "properties": {
-                    "passed": {"type": "boolean"},
-                    "reason": {"type": "string"},
-                    "followup_tool": {"type": ["string", "null"]},
-                    "followup_args": {"type": "object"},
+    should_critique = bool(observations) or bool(session_files)
+    if not bridge.cancelled and should_critique:
+        seen_followups: set[str] = set()
+        for critic_turn in range(1, 4):
+            if bridge.cancelled:
+                break
+            await bridge.emit(status="Reviewing progress against your goal…", icon="Check")
+            critic_res = await _call_registry_async(
+                prompt=(
+                    "You are Hina's autonomous reasoning critic. Compare the user's request against the tool observations, "
+                    "session files, and available tools. Check whether the user's actual intent has enough concrete evidence to answer completely. "
+                    "For example: if the user asked to summarize/inspect/read a file or archive and `read_any_file`/`read_pdf` has not been run on it yet, "
+                    "set passed=false and return followup_tool='read_any_file' with the filename. If a memory or past chat is needed, call `search_saved_memories` or `search_past_chats`. "
+                    'Return ONLY JSON: {"passed": bool, "reason": str, "followup_tool": str|null, "followup_args": object}.'
+                ),
+                query=json.dumps({
+                    "user_request": agent_request[:3000],
+                    "attachments": _TURN_ATTACHMENTS.get(),
+                    "session_files": session_files,
+                    "observations": observations[-10:],
+                    "docker_ledger": _docker_ledger(observations)[-8:],
+                    "available_tools": sorted(available_tools),
+                    "tool_schemas": {
+                        name: schema_by_name[name].get("parameters", {})
+                        for name in sorted(available_tools)
+                        if name in schema_by_name
+                    },
+                }, ensure_ascii=False, default=str),
+                mode=Mode.SUMMARIZER,
+                fmt=Format.JSON,
+                json_schema_hint={
+                    "type": "object",
+                    "properties": {
+                        "passed": {"type": "boolean"},
+                        "reason": {"type": "string"},
+                        "followup_tool": {"type": ["string", "null"]},
+                        "followup_args": {"type": "object"},
+                    },
+                    "required": ["passed", "reason"],
                 },
-                "required": ["passed", "reason"],
-            },
-            max_tokens=450,
-        )
-        parsed_critic = critic_res.data if critic_res.ok and isinstance(critic_res.data, dict) else (
-            JSONSanitizer.extract_and_parse(critic_res.text) if critic_res.ok else None
-        )
-        if isinstance(parsed_critic, dict):
+                max_tokens=500,
+            )
+            parsed_critic = critic_res.data if critic_res.ok and isinstance(critic_res.data, dict) else (
+                JSONSanitizer.extract_and_parse(critic_res.text) if critic_res.ok else None
+            )
+            if not isinstance(parsed_critic, dict):
+                break
             critic_review = parsed_critic
+            if parsed_critic.get("passed") is not False:
+                break
             ftool = parsed_critic.get("followup_tool")
             fargs = parsed_critic.get("followup_args")
             if (
-                parsed_critic.get("passed") is False
-                and isinstance(ftool, str)
+                isinstance(ftool, str)
                 and ftool in tool_to_session
                 and isinstance(fargs, dict)
                 and not validate_tool_arguments(schema_by_name.get(ftool, {}).get("parameters"), fargs)
             ):
-                await bridge.emit(status=f"Running critic follow-up ({ftool})…", icon="Wrench")
+                call_sig = json.dumps([ftool, fargs], sort_keys=True, ensure_ascii=False, default=str)
+                if call_sig in seen_followups:
+                    break
+                seen_followups.add(call_sig)
+                await bridge.emit(status=f"Running follow-up ({ftool})…", icon="Wrench")
                 _, followup_obs = await execute_step(
                     len(unique_steps) + len(observations) + 1,
                     {
-                        "id": "critic_followup",
+                        "id": f"critic_followup_{critic_turn}",
                         "action": ftool,
                         "purpose": str(parsed_critic.get("reason") or "Complete missing step found by critic.")[:180],
                         "tool": ftool,
                         "arguments": fargs,
                         "input_from": [],
-                        "output_key": "critic_followup_result",
+                        "output_key": f"critic_followup_{critic_turn}_result",
                     },
                 )
                 observations.append(followup_obs)
+            else:
+                break
 
     _save_turn_state(
         _TURN_SESSION_ID.get(),
         {
             "timestamp": datetime.now().isoformat(),
             "user_request": user_text,
-            "attachments": _TURN_ATTACHMENTS.get(),
+            "attachments": list(dict.fromkeys([*_TURN_ATTACHMENTS.get(), *session_files])),
             "thinking": _TURN_THINKING.get(),
             "workplace": "hina-workplace",
             "plan": displayed_steps,
@@ -2345,6 +2332,7 @@ async def _run_planned_agent_turn(
         uninvoked_tools=uninvoked_tools,
     )
 
+
 async def _connect_mcp_server(server_name: str, params: StdioServerParameters):
     """Connect one MCP server with task-local AnyIO context cleanup."""
     server_stack = AsyncExitStack()
@@ -2363,10 +2351,6 @@ async def _connect_mcp_server(server_name: str, params: StdioServerParameters):
         await server_stack.aclose()
         raise
 
-
-# ---------------------------------------------------------------------------
-# 4. Main turn loop
-# ---------------------------------------------------------------------------
 
 _MULTIFILE_PROJECT_RE = re.compile(
     r"\b(?:multi[-\s]?file|ecommerce|e-commerce|landing\s+page|full\s+project|web\s+project|"
@@ -2516,8 +2500,8 @@ async def _run_agent_turn(user_text: str):
 
         thinking_on = _TURN_THINKING.get()
         attachments = _TURN_ATTACHMENTS.get()
-        has_workplace_ref = 'Active 24/7 Docker workplace' in _TURN_MEMORY_CONTEXT.get() and bool(re.search(r'\b(?:that\s+file|the\s+file|current\s+code|the\s+code|this\s+code|container|conatiner|docker|workplace|export|give\s+me\s+back)\b', user_text, re.I))
-        if not _tool_request_needs_planning(user_text) and not thinking_on and not attachments and not has_workplace_ref and not _is_multifile_project_request(user_text):
+        session_files = _TURN_SESSION_FILES.get()
+        if _TRIVIAL_GREETING_RE.fullmatch(user_text or "") and not attachments and not thinking_on:
             await _run_planned_agent_turn(user_text, [], {}, {})
             return
 
@@ -2526,10 +2510,12 @@ async def _run_agent_turn(user_text: str):
         async with AsyncExitStack() as stack:
             configured_servers = [name for name in mcp_servers if name != "hina-ui"]
             server_names = _likely_mcp_servers(user_text, configured_servers)
-            if thinking_on or attachments or has_workplace_ref or _is_multifile_project_request(user_text):
-                for required_srv in ("file-tools", "docker-sandbox"):
-                    if required_srv in configured_servers and required_srv not in server_names:
-                        server_names.append(required_srv)
+            for core_srv in ("file-tools", "memory"):
+                if core_srv in configured_servers and core_srv not in server_names:
+                    server_names.append(core_srv)
+            if thinking_on or attachments or session_files or _is_multifile_project_request(user_text):
+                if "docker-sandbox" in configured_servers and "docker-sandbox" not in server_names:
+                    server_names.append("docker-sandbox")
             preloaded_skills = []
             for name in server_names:
                 skill = load_skill(name, server_entries.get(name))
@@ -2617,7 +2603,7 @@ async def run_agent_turn(user_text: str, session_id: str = "", thinking: bool = 
         doc_files = [a for a in clean_attachments if a.lower().endswith((".pdf", ".zip", ".docx", ".xlsx", ".pptx"))]
         notes = []
         if non_doc:
-            notes.append(f"[Attached files auto-staged in 24/7 Docker workplace /workspace/: {', '.join(non_doc)}]")
+            notes.append(f"[Attached files auto-staged in 24/7 Docker workplace /workspace/ and outputs/: {', '.join(non_doc)}]")
         if doc_files:
             notes.append(f"[Attached document/archive files in outputs/: {', '.join(doc_files)}]")
         effective_user_text = f"{user_text}\n\n" + "\n".join(notes)
@@ -2633,9 +2619,9 @@ async def run_agent_turn(user_text: str, session_id: str = "", thinking: bool = 
         base_req = effective_user_text
     elif clean_attachments:
         base_req = f"{base_req}\n[Attached files: {', '.join(clean_attachments)}]"
-    request_token = _TURN_RESOLVED_REQUEST.set(base_req)
-    context_token = _TURN_CONTEXT_DETAILS.set(resolution.get("context") if isinstance(resolution.get("context"), dict) else {})
+
     prior_state = await asyncio.to_thread(_load_turn_state, safe_session_id)
+    prior_files: List[str] = []
     workplace_note = ""
     if prior_state:
         prior_files = list(dict.fromkeys([
@@ -2649,16 +2635,21 @@ async def run_agent_turn(user_text: str, session_id: str = "", thinking: bool = 
         prior_tools = [str(obs.get("tool")) for obs in (prior_state.get("observations") or []) if isinstance(obs, dict) and obs.get("tool")]
         if prior_files or any(t.startswith("docker_") for t in prior_tools):
             workplace_note = (
-                f"Active 24/7 Docker workplace: container={prior_state.get('workplace', 'hina-workplace')}, "
-                f"known_files={prior_files[:10]}, recent_tools={prior_tools[-6:]}. "
-                "Use docker_session_exec / docker_export_file to access or export these files."
+                f"Active session files (outputs/ or /workspace/): {prior_files[:10]}; "
+                f"container={prior_state.get('workplace', 'hina-workplace')}, recent_tools={prior_tools[-6:]}. "
+                "Use read_any_file / read_pdf / docker_session_exec directly if the user refers to any of these files."
             )
+    all_session_files = list(dict.fromkeys([*clean_attachments, *prior_files]))[:12]
+    if all_session_files and not clean_attachments:
+        base_req = f"{base_req}\n[Session files available to read directly: {', '.join(all_session_files)}]"
+
+    request_token = _TURN_RESOLVED_REQUEST.set(base_req)
+    context_token = _TURN_CONTEXT_DETAILS.set(resolution.get("context") if isinstance(resolution.get("context"), dict) else {})
+    session_files_token = _TURN_SESSION_FILES.set(all_session_files)
+
     mem_text = await asyncio.to_thread(format_context, user_text, safe_session_id)
     if workplace_note:
         mem_text = f"{workplace_note}\n\n{mem_text}".strip()
-        if not clean_attachments and re.search(r"\b(?:that\s+file|the\s+file|from\s+(?:container|conatiner|docker|workplace)|give\s+me\s+back)\b", user_text, re.I):
-            base_req = f"{base_req}\n[{workplace_note}]"
-            _TURN_RESOLVED_REQUEST.set(base_req)
     memory_token = _TURN_MEMORY_CONTEXT.set(mem_text)
     skill_token = _TURN_SKILL_CONTEXT.set("")
     try:
@@ -2668,6 +2659,7 @@ async def run_agent_turn(user_text: str, session_id: str = "", thinking: bool = 
     finally:
         _TURN_SKILL_CONTEXT.reset(skill_token)
         _TURN_MEMORY_CONTEXT.reset(memory_token)
+        _TURN_SESSION_FILES.reset(session_files_token)
         _TURN_CONTEXT_DETAILS.reset(context_token)
         _TURN_RESOLVED_REQUEST.reset(request_token)
         _TURN_SESSION_ID.reset(session_token)

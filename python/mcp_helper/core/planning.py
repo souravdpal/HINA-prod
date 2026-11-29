@@ -17,7 +17,7 @@ from direct_mcp import (
     infer_web_research_query,
 )
 
-MAX_PLANNED_TOOL_CALLS = 4
+MAX_PLANNED_TOOL_CALLS = 6
 _WEBSITE_URL_RE = re.compile(
     r"(?<![\w@])(?:https?://)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::\d{1,5})?(?:/[\w\-./?%&=#~:+,;@]*)?",
     re.IGNORECASE,
@@ -171,6 +171,7 @@ def _tool_request_needs_planning(user_text: str) -> bool:
         or _MUSIC_REQUEST_RE.search(user_text)
         or re.search(
             r"\b(?:search|research|look\s+up|browse|find|latest|recent|current|today|compare|"
+            r"summari[sz]e|explain|analy[sz]e|inspect|extract|read|open|"
             r"images?|photos?|pictures?|pics?|screenshots?|pinterest|pinsert)\b",
             user_text,
             flags=re.IGNORECASE,
@@ -185,7 +186,7 @@ def _likely_mcp_servers(user_text: str, configured_servers: List[str]) -> List[s
     if is_web_search_followup(user_text):
         requested.add("web-research")
     elif is_contextual_followup(user_text):
-        requested.update(configured_servers)
+        requested.update(s for s in configured_servers if s not in {"notion", "github"})
     image_query = infer_image_query(user_text)
     if re.search(r"\b(?:pinterest|pinsert)\b", user_text, re.I):
         requested.add("pinterest")
@@ -203,7 +204,9 @@ def _likely_mcp_servers(user_text: str, configured_servers: List[str]) -> List[s
         requested.add("web-research")
     if _MUSIC_REQUEST_RE.search(user_text):
         requested.add("music")
-    if _is_file_tool_request(user_text) or _ARTIFACT_REQUEST_RE.search(user_text):
+    if _is_file_tool_request(user_text) or _ARTIFACT_REQUEST_RE.search(user_text) or re.search(
+        r"\b(?:summari[sz]e|extract|inspect|read|open)\b", user_text, re.I
+    ):
         requested.add("file-tools")
     if is_memory_request(user_text) or _requested_memory_note(user_text):
         requested.add("memory")
@@ -291,7 +294,6 @@ def _fallback_plan(user_text: str, available_tools: set[str]) -> List[Dict[str, 
         if "search_past_chats" in available_tools:
             steps.append({"purpose": "Search the conversation history for the requested context.", "tool": "search_past_chats", "arguments": {"query": mem_query, "limit": 5}})
     if _is_file_tool_request(user_text):
-        # File creation arguments need content generation, so defer those requests to the planner.
         if re.search(r"\b(?:read|open|extract|summari[sz]e)\b.*\.pdf\b", user_text, re.I) and "read_pdf" in available_tools:
             filename = re.search(r"([\w .-]+\.pdf)\b", user_text, re.I)
             if filename:
@@ -342,20 +344,20 @@ def _fallback_plan(user_text: str, available_tools: set[str]) -> List[Dict[str, 
 def _planner_prompt(tool_catalog: List[Dict[str, Any]], skill_context: str = "") -> str:
     catalog = json.dumps(tool_catalog, ensure_ascii=False, separators=(",", ":"))
     return (
-        "You are Hina's task planner. Convert the request into the smallest set of concrete tool "
-        "steps that can satisfy it. Decompose multi-part requests so EVERY independent objective has its own tool step "
-        "(for example, music + web search, or code + docker_run_test). Use current search for current "
-        "facts, and use image search when images are requested. Avoid duplicate or speculative calls. "
-        "Always use memory tools (`search_saved_memories` and `search_past_chats` with 2-3 focused keywords) "
-        "whenever the user refers to prior chats, earlier files/attachments, preferences, or past decisions. "
+        "You are Hina's autonomous task planner. Convert the request into concrete tool steps that fully satisfy it. "
+        "You have full access to all tools in the catalog—never ask the user to re-upload a file or tell you to read a staged file. "
+        "If any file/attachment is mentioned in the request, recent chat context, or session files, call `read_any_file` (or `read_pdf` / `docker_session_exec`) directly on that filename. "
+        "Never call `web_search` for a local uploaded/staged file or internal chat follow-up. "
+        "Always use memory tools (`search_saved_memories` and `search_past_chats` with 2-3 focused keywords) whenever prior chats, files, preferences, or decisions could help. "
+        "Decompose multi-part requests so EVERY independent objective has its own tool step (for example, music + web search, or code + docker_run_test). "
         "When a user provides a website URL and asks about that site, call read_website on that exact URL before making claims. "
         f"Choose only tools in this catalog: {catalog}\n"
         + (f"Read these relevant server skills before choosing and calling tools:\n{skill_context}\n" if skill_context else "")
         + "Return one JSON plan with this shape: {\"task_summary\":\"short objective\","
         "\"inferred_context\":{\"topic\":\"...\",\"audience_or_owner\":\"...\",\"target_format\":\"...\",\"source\":\"user or recent_turn\"},"
         "\"steps\":[{\"id\":\"step_1\",\"action\":\"short action\",\"purpose\":\"short objective\","
-        "\"tool\":\"exact tool name or null\",\"arguments\":{},\"input_from\":[],\"output_key\":\"step_1_result\"}]}. Use at most four tool steps. "
-        "Keep queries focused and arguments small. Do not call ui_send. Use file tools only when the user requests a file or artifact. "
+        "\"tool\":\"exact tool name or null\",\"arguments\":{},\"input_from\":[],\"output_key\":\"step_1_result\"}]}. Use at most six tool steps. "
+        "Keep queries focused and arguments small. Do not call ui_send. Use file-creation tools only when the user requests creating a file or artifact. "
         "For create_html_artifact, provide the requested title and set html to an empty string; the code generator fills the source after planning. "
         "For create_file, provide a safe filename and set text content to an empty string; the host generates the body after planning. "
         "For a research-backed PDF, plan source-gathering steps first and do not call create_pdf; the PDF is prepared after evidence is collected. "
