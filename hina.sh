@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Hina launcher: runs everything directly on your machine (no Docker).
 #
+#   ./hina.sh                         show all available commands
 #   ./hina.sh start                      web app + gateway + model host, local only
 #   ./hina.sh stop
 #   ./hina.sh restart
@@ -30,7 +31,6 @@ FRONTEND_DIR="$ROOT_DIR/hinav4-frontend"
 FRONTEND_NEXT="$FRONTEND_DIR/node_modules/next/dist/bin/next"
 
 RUN_DIR="$ROOT_DIR/.hina-run"
-mkdir -p "$RUN_DIR"
 PID_FILE="$ROOT_DIR/.hina-app.pid"            # web app (kept for compatibility)
 MODEL_PID_FILE="$ROOT_DIR/.hina-model-host.pid"
 LOG_FILE="$ROOT_DIR/.hina-app.log"
@@ -467,6 +467,7 @@ print_public_link() {
 }
 
 start_local() {
+  mkdir -p "$RUN_DIR"
   ensure_dependencies
   printf 'local\n' >"$MODE_FILE"
   start_web_app
@@ -475,6 +476,7 @@ start_local() {
 
 start_exposed() {
   local kind="${1:-$DEFAULT_TUNNEL}"
+  mkdir -p "$RUN_DIR"
   ensure_dependencies
   have curl || { err "curl is required."; return 1; }
   printf 'expose\n' >"$MODE_FILE"
@@ -559,6 +561,7 @@ doctor() {
 usage() {
   cat >&2 <<EOF
 Usage: $0 <command>
+  help                          show this command list
   start                         start Hina locally
   stop                          stop everything this script started
   restart                       stop, then start in the same mode
@@ -572,6 +575,11 @@ Usage: $0 <command>
   doctor                        check prerequisites
 EOF
 }
+
+if [[ -z "${1:-}" || "$1" == "help" || "$1" == "--help" || "$1" == "-h" ]]; then
+  usage
+  exit 0
+fi
 
 case "${1:-}" in
   start) start_local ;;
@@ -593,5 +601,9 @@ case "${1:-}" in
   unexpose) stop_all || true; start_local ;;
   link) print_public_link ;;
   doctor) doctor ;;
-  *) usage; exit 2 ;;
+  *)
+    err "Unknown command: $1"
+    usage
+    exit 2
+    ;;
 esac
