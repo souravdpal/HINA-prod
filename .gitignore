@@ -25,6 +25,7 @@ htmlcov/
 *.sqlite3
 *.sqlite3-*
 /python/mcp_helper/data/
+/python/data/workspaces/
 
 # Generated outputs, research caches, and browser profiles
 **/search_data/
