@@ -4,6 +4,7 @@ import { isDone } from "./protocol";
 export type Part =
   | { kind: "status"; id: string; label: string; icon?: string }
   | { kind: "text"; id: string; blockId: string; text: string }
+  | { kind: "question"; id: string; questionId: string; prompt: string; options: string[]; questionKind: "clarification" | "approval"; allowFreeText?: boolean; answered?: string }
   | { kind: "tool"; id: string; callId: string; name: string; args?: Record<string, unknown>; state: "running" | "ok" | "error" | "cancelled"; summary?: string; output?: unknown; startedAt?: number; durationMs?: number }
   | { kind: "table"; id: string; title?: string; columns: string[]; rows: Array<Array<string | number | null>> }
   | { kind: "image"; id: string; url: string; alt?: string; caption?: string }
@@ -39,7 +40,7 @@ export interface MusicPlayback {
 }
 
 /** idle = input unlocked. streaming/stalled = locked until a frame has done:true */
-export type Phase = "idle" | "streaming" | "stalled";
+export type Phase = "idle" | "streaming" | "stalled" | "awaiting_input";
 export type Connection = "connecting" | "open" | "closed";
 
 export interface ChatState {
@@ -65,6 +66,7 @@ export interface ChatState {
 export type Action =
   | { type: "send"; id: string; text: string; requestText?: string; attachments?: string[] }
   | { type: "event"; event: ServerEvent; doneKey: string }
+  | { type: "question_answered"; questionId: string; answer: string }
   | { type: "music_control_pending" }
   | { type: "music_control_timeout" }
   | { type: "music_search_pending"; query: string; append?: boolean }
@@ -163,6 +165,15 @@ function applyEvent(msg: Message, ev: ServerEvent) {
       const blockId = ev.blockId ?? "default";
       if (last?.kind === "text" && last.blockId === blockId) parts[parts.length - 1] = { ...last, text: last.text + ev.delta };
       else parts.push({ kind: "text", id: uid(), blockId, text: ev.delta });
+      break;
+    }
+    case "question": {
+      const prior = parts.find((part) => part.kind === "question" && part.questionId === ev.questionId);
+      if (prior?.kind === "question") break;
+      parts.push({
+        kind: "question", id: ev.questionId, questionId: ev.questionId, prompt: ev.prompt,
+        options: ev.options, questionKind: ev.kind, allowFreeText: ev.allowFreeText,
+      });
       break;
     }
     case "tool_call":
@@ -330,15 +341,24 @@ export function reducer(state: ChatState, a: Action): ChatState {
         musicPlayback,
         musicControlPending: musicPlayback === state.musicPlayback ? state.musicControlPending : false,
         musicControlError: musicPlayback === state.musicPlayback ? state.musicControlError : null,
-        phase: finished ? "idle" : "streaming",
+        phase: finished ? "idle" : a.event.type === "question" ? "awaiting_input" : "streaming",
       };
+    }
+    case "question_answered": {
+      const messages = state.messages.map((message) => ({
+        ...message,
+        parts: message.parts.map((part) => part.kind === "question" && part.questionId === a.questionId
+          ? { ...part, answered: a.answer }
+          : part),
+      }));
+      return { ...state, messages, phase: state.phase === "awaiting_input" ? "streaming" : state.phase };
     }
     case "stalled":
       return state.phase === "streaming" ? { ...state, phase: "stalled" } : state;
     case "music_control_pending":
       return { ...state, musicControlPending: true, musicControlError: null };
     case "music_control_timeout":
-      return { ...state, musicControlPending: false, musicControlError: "The music player did not respond. Try that control again." };
+      return { ...state, musicControlPending: false, musicControlError: "" };
     case "music_search_pending":
       return {
         ...state,

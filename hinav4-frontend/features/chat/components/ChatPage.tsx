@@ -47,6 +47,7 @@ function Shell() {
   const { config } = useModelConfig();
   const { doc } = useCanvas();
   const chat = useChat(config);
+  const { clear, restore, send, stop } = chat;
   const { theme, toggleTheme } = useTheme();
   const setAgentCount = chat.setAgentCount;
   const history = useChatHistory(chat.state.messages, chat.restore);
@@ -57,7 +58,11 @@ function Shell() {
   const [sidebarResizing, setSidebarResizing] = useState(false);
   const [canvasWidth, setCanvasWidth] = useState("45%");
   const [canvasResizing, setCanvasResizing] = useState(false);
-  const [canvasVisible, setCanvasVisible] = useState(true);
+  const [hiddenCanvasDocId, setHiddenCanvasDocId] = useState<string | null>(null);
+  const canvasVisible = Boolean(doc && hiddenCanvasDocId !== doc.id);
+  const setCanvasVisible = useCallback((visible: boolean) => {
+    if (doc) setHiddenCanvasDocId(visible ? null : doc.id);
+  }, [doc]);
   const [sidebarPreferencesLoaded, setSidebarPreferencesLoaded] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState("");
@@ -69,25 +74,23 @@ function Shell() {
   const [dropNotice, setDropNotice] = useState("");
   const dragDepth = useRef(0);
   const { phase, connection, messages } = chat.state;
+  const activeChatId = history.activeId;
+  const startNewHistory = history.startNew;
 
   const handleDroppedFiles = useCallback(() => setDroppedFiles(null), []);
   const dismissDropNotice = useCallback(() => setDropNotice(""), []);
-  const messagesRef = useRef(messages);
-  const activeChatIdRef = useRef(history.activeId);
-  messagesRef.current = messages;
-  activeChatIdRef.current = history.activeId;
   const copyAssistantText = useCallback((text: string) => {
     void navigator.clipboard.writeText(text).catch(() => undefined);
   }, []);
   const regenerateAssistant = useCallback((index: number, prompt: string, attachments?: string[]) => {
-    if (chat.state.phase !== "idle" || !prompt) return;
-    chat.restore(messagesRef.current.slice(0, index));
-    chat.send(prompt, activeChatIdRef.current, false, attachments ?? []);
-  }, [chat.restore, chat.send, chat.state.phase]);
+    if (phase !== "idle" || !prompt) return;
+    restore(messages.slice(0, index));
+    send(prompt, activeChatId, false, attachments ?? []);
+  }, [phase, restore, send, messages, activeChatId]);
   const branchConversation = useCallback((index: number) => {
-    history.startNew();
-    chat.restore(messagesRef.current.slice(0, index + 1));
-  }, [history.startNew, chat.restore]);
+    startNewHistory();
+    restore(messages.slice(0, index + 1));
+  }, [startNewHistory, restore, messages]);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
@@ -116,21 +119,21 @@ function Shell() {
   }, [sidebarMode, sidebarWidth, sidebarPreferencesLoaded]);
 
   useEffect(() => {
-    try {
-      const savedPins: unknown = JSON.parse(window.localStorage.getItem(PINNED_CHATS_KEY) ?? "[]");
-      if (Array.isArray(savedPins)) setPinnedChatIds(savedPins.filter((item): item is string => typeof item === "string"));
-    } catch {
-      // Theme and pin preferences are optional.
-    }
+    const frame = window.requestAnimationFrame(() => {
+      try {
+        const savedPins: unknown = JSON.parse(window.localStorage.getItem(PINNED_CHATS_KEY) ?? "[]");
+        if (Array.isArray(savedPins)) setPinnedChatIds(savedPins.filter((item): item is string => typeof item === "string"));
+      } catch {
+        // Theme and pin preferences are optional.
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   useEffect(() => {
-    setHistoryNow(new Date());
+    const frame = window.requestAnimationFrame(() => setHistoryNow(new Date()));
+    return () => window.cancelAnimationFrame(frame);
   }, []);
-
-  useEffect(() => {
-    if (doc) setCanvasVisible(true);
-  }, [doc?.id]);
 
   useEffect(() => {
     if (connection !== "open") return;
@@ -152,11 +155,11 @@ function Shell() {
   }, [connection, setAgentCount]);
 
   const startNewChat = useCallback(() => {
-    if (phase !== "idle") chat.stop();
-    chat.clear();
-    history.startNew();
+    if (phase !== "idle") stop();
+    clear();
+    startNewHistory();
     setMobileSidebarOpen(false);
-  }, [phase, chat.stop, chat.clear, history.startNew]);
+  }, [phase, stop, clear, startNewHistory]);
 
   const submit = (text: string, thinking = false, attachments: string[] = []) => {
     if (text === "/clear") { startNewChat(); return true; }
@@ -251,12 +254,12 @@ function Shell() {
         setMobileSidebarOpen(false);
       } else if (event.key === "\\") {
         event.preventDefault();
-        if (doc && config.features.canvas) setCanvasVisible((visible) => !visible);
+        if (doc && config.features.canvas) setCanvasVisible(!canvasVisible);
       }
     };
     const onEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (phase !== "idle") { event.preventDefault(); chat.stop(); }
+      if (phase !== "idle") { event.preventDefault(); stop(); }
       else if (maker) { event.preventDefault(); setMaker(false); }
       else if (mobileSidebarOpen) { event.preventDefault(); setMobileSidebarOpen(false); }
       else if (doc && canvasVisible) { event.preventDefault(); setCanvasVisible(false); }
@@ -267,7 +270,7 @@ function Shell() {
       window.removeEventListener("keydown", onShortcut);
       window.removeEventListener("keydown", onEscape);
     };
-  }, [startNewChat, doc, config.features.canvas, phase, chat.stop, maker, mobileSidebarOpen, canvasVisible]);
+  }, [startNewChat, doc, config.features.canvas, phase, stop, maker, mobileSidebarOpen, canvasVisible, setCanvasVisible]);
 
   const togglePin = (id: string) => {
     const next = pinnedChatIds.includes(id) ? pinnedChatIds.filter((item) => item !== id) : [id, ...pinnedChatIds];
@@ -445,17 +448,19 @@ function Shell() {
           </div>
           <span className="spacer" />
           <Link href="/cloud" className="top-cloud-link" aria-label="Hina Cloud" title="Hina Cloud (Artifacts & Files)"><Cloud size={16} /><span>Cloud</span></Link>
-          {doc && config.features.canvas && <button type="button" className="canvas-toggle" onClick={() => setCanvasVisible((visible) => !visible)} aria-label={canvasVisible ? "Hide artifact workspace" : "Show artifact workspace"} aria-pressed={canvasVisible} title="Toggle artifact workspace">{canvasVisible ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}</button>}
+          {doc && config.features.canvas && <button type="button" className="canvas-toggle" onClick={() => setCanvasVisible(!canvasVisible)} aria-label={canvasVisible ? "Hide artifact workspace" : "Show artifact workspace"} aria-pressed={canvasVisible} title="Toggle artifact workspace">{canvasVisible ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}</button>}
           <button type="button" onClick={toggleTheme} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`} title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}>{theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}</button>
           <button type="button" onClick={() => setMaker((v) => !v)} aria-label="Workspace settings" title="Workspace settings"><Settings2 size={17} /></button>
         </header>
         <MessageList
           messages={messages}
+          phase={phase}
           musicPlayback={chat.state.musicPlayback}
           onSuggestion={(prompt) => chat.send(prompt, history.activeId)}
           onCopy={copyAssistantText}
           onRegenerate={regenerateAssistant}
           onBranch={branchConversation}
+          onQuestionAnswer={chat.answerQuestion}
         />
         <div className="music-dock">
           <MusicNowPlaying

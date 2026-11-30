@@ -22,7 +22,10 @@ export function FeatureMaker({ open, onClose, simulate }: { open: boolean; onClo
   const [err, setErr] = useState("");
   const [frames, setFrames] = useState(() => JSON.stringify(sampleFrames, null, 2));
 
-  useEffect(() => { setRaw(JSON.stringify(config, null, 2)); }, [config]);
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => setRaw(JSON.stringify(config, null, 2)));
+    return () => window.cancelAnimationFrame(frame);
+  }, [config]);
   if (!open) return null;
 
   const apply = () => {

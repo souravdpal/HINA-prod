@@ -1,7 +1,7 @@
 # File creation and PDF skill
 
 ## Goal
-Create a complete, downloadable file in the format the user requested and confirm that it was written correctly.
+Create a complete, downloadable file in the format the user requested and confirm that it was written correctly. User uploads live directly in Hina's shared workspace; generated deliverables live in outputs/.
 
 ## Required MCP tools
 - `create_file`
@@ -24,7 +24,7 @@ Create a complete, downloadable file in the format the user requested and confir
 The file contains only the requested deliverable, with readable headings, lists, and source links where relevant. Report the file name, type, and size in the activity result.
 
 ## Guards
-Never put model tool-call markup, JSON plans, refusal text, or status messages into a user file. Use UTF-8 for text, validate content before saving, and keep paths inside the outputs folder. Do not claim a file was created until `inspect_file` confirms it.
+Never put model tool-call markup, JSON plans, refusal text, or status messages into a user file. Use UTF-8 for text, validate content before saving, and keep generated deliverables inside the outputs folder. Do not claim a file was created until `inspect_file` confirms it.
 
 HTML must be a complete, indented document from `<!doctype html>` to `</html>`, with closed `head` and `body` sections and working controls. Do not leave TODOs, placeholders, or unfinished tags.
 

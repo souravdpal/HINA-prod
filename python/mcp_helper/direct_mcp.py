@@ -6,7 +6,6 @@ DIRECT_MCP_MODES = {
     "music": "music",
     "image-search": "images",
     "youtube": "youtube",
-    "pinterest": "pinterest",
 }
 _DIRECT_MENTION_RE = re.compile(r"^\s*@([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\s+(.*))?\s*$", re.DOTALL)
 _IMAGE_NOUN_RE = re.compile(r"\b(?:images?|pics?|pictures?|photos?|photographs?)\b", re.IGNORECASE)
@@ -30,6 +29,7 @@ _IMAGE_NOUN_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _IMAGE_CLEANUP_RE = re.compile(r"\b(?:images?|pics?|pictures?|photos?|photographs?|please|some|the|a|an|me)\b", re.IGNORECASE)
+_IMAGE_COUNT_RE = re.compile(r"\b([\d,]+)\s+(?:images?|pics?|pictures?|photos?|photographs?)\b", re.IGNORECASE)
 _IMAGE_EXPLANATION_RE = re.compile(r"^(?:how|why|what|when|where|who|whether)\b", re.IGNORECASE)
 _CURRENT_FOLLOWUP_RE = re.compile(
     r"\b(?:and|also|plus|tell me|what|who|how|where|when|why|is|are|does|do|doing)\b.*"
@@ -68,6 +68,17 @@ def parse_direct_mcp_mention(
     return (server_name, (match.group(2) or "").strip()) if server_name else None
 
 
+def infer_image_count(text: str, default: Optional[int] = 20) -> Optional[int]:
+    """Read an explicitly requested image count, including comma-separated thousands."""
+    match = _IMAGE_COUNT_RE.search(text or "")
+    if not match:
+        return default
+    try:
+        return max(1, int(match.group(1).replace(",", "")))
+    except (ValueError, OverflowError):
+        return default
+
+
 def infer_image_query(user_text: str) -> Optional[str]:
     """Extract the subject from a natural-language image request, if present."""
     if not _IMAGE_NOUN_RE.search(user_text):
@@ -78,7 +89,8 @@ def infer_image_query(user_text: str) -> Optional[str]:
     if not intent_prefix and not _IMAGE_SEARCH_SHAPE_RE.search(user_text):
         return None
 
-    query = _IMAGE_INTENT_PREFIX_RE.sub("", user_text, count=1)
+    query = _IMAGE_COUNT_RE.sub(" ", user_text, count=1)
+    query = _IMAGE_INTENT_PREFIX_RE.sub("", query, count=1)
     query = _IMAGE_FOLLOWUP_RE.sub("", query, count=1)
     query = _IMAGE_NOUN_PHRASE_RE.sub(" ", query)
     query = _IMAGE_CLEANUP_RE.sub(" ", query)
@@ -145,13 +157,15 @@ def resolve_direct_mcp_call(
         return "web_search", {"query": query, "max_sources": 6, "max_images": 4}
 
     if server_name == "image-search" and DIRECT_MCP_MODES[server_name] == "images":
-        return "search_images", {"query": query, "max_results": 20, "safe_search": "Moderate"}
+        max_results = infer_image_count(query, default=20) or 20
+        cleaned_query = infer_image_query(query) or _IMAGE_COUNT_RE.sub(" ", query, count=1).strip()
+        page_url = re.search(r"https?://[^\s<>]+", query.strip(), re.IGNORECASE)
+        if page_url:
+            return "scrape_images_from_url", {"url": page_url.group(0).rstrip(".,);]"), "max_results": max_results}
+        return "search_images", {"query": cleaned_query or query, "max_results": max_results, "safe_search": "Moderate"}
 
     if server_name == "youtube" and DIRECT_MCP_MODES[server_name] == "youtube":
         return "yt_finder", {"query": query}
-
-    if server_name == "pinterest" and DIRECT_MCP_MODES[server_name] == "pinterest":
-        return "search_pinterest", {"query": query, "max_results": 50}
 
     if server_name == "music" and DIRECT_MCP_MODES[server_name] == "music":
         command = query.strip()

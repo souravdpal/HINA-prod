@@ -16,6 +16,7 @@ Frame sent to the browser (all fields optional, empty = ignored):
 Only `"done": true` ends a turn in the UI.
 """
 import asyncio
+from contextvars import ContextVar
 import functools
 import inspect
 import json
@@ -208,6 +209,9 @@ class UIBridge:
         self._closing = False
         self._cancelled = False
         self._turn_open = False
+        self._active_turn_id = ""
+        self._turn_context: ContextVar[str] = ContextVar(f"hina_ui_turn_{id(self)}", default="")
+        self._pending_questions: dict[str, asyncio.Future[str | None]] = {}
 
     # -- lifecycle ----------------------------------------------------------------------
     def start(self) -> None:
@@ -284,8 +288,22 @@ class UIBridge:
             if kind == "user_message":
                 self._cancelled = False
                 self._turn_open = True
+                self._active_turn_id = str(msg.get("id") or "")
+                for future in self._pending_questions.values():
+                    if not future.done():
+                        future.set_result(None)
             elif kind == "cancel":
                 self._cancelled = True
+                for future in self._pending_questions.values():
+                    if not future.done():
+                        future.set_result(None)
+            elif kind == "question_answer":
+                if str(msg.get("turnId") or "") != self._active_turn_id:
+                    continue
+                future = self._pending_questions.get(str(msg.get("questionId") or ""))
+                if future and not future.done():
+                    future.set_result(str(msg.get("answer") or "")[:2000])
+                continue
             if self._incoming.full():
                 self._incoming.get_nowait()  # nobody is listening (e.g. MCP subprocess): drop oldest
             self._incoming.put_nowait(msg)
@@ -309,6 +327,9 @@ class UIBridge:
         if not frame:
             return False
         self.start()
+        turn_id = self._turn_context.get() or self._active_turn_id
+        if turn_id and "turnId" not in frame:
+            frame = {**frame, "turnId": turn_id}
         self._turn_open = frame.get("done") is not True
         self._pending.append(json.dumps(frame, ensure_ascii=False, default=str))
         while len(self._pending) > self.max_buffer:
@@ -321,6 +342,43 @@ class UIBridge:
     async def emit(self, **fields: Any) -> bool:
         """bridge.emit(status="Installing…", tool={"id": "t1", "name": "run_command"}, text="…", done=False)"""
         return await self.send(build_frame(**fields))
+
+    def set_turn(self, turn_id: str) -> None:
+        """Associate MCP tool output with the browser turn that invoked it."""
+        if turn_id:
+            self._active_turn_id = str(turn_id)[:120]
+
+    async def ask_user(
+        self,
+        prompt: str,
+        options: list[str],
+        *,
+        kind: str = "clarification",
+        allow_free_text: bool = False,
+        timeout: float = 900,
+    ) -> str | None:
+        """Pause the current agent turn for an in-thread choice and resume on its answer."""
+        self.start()
+        question_id = uuid.uuid4().hex[:16]
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[str | None] = loop.create_future()
+        self._pending_questions[question_id] = future
+        try:
+            await self.send({
+                "type": "question",
+                "questionId": question_id,
+                "prompt": str(prompt)[:800],
+                "options": [str(option)[:140] for option in options[:6] if str(option).strip()],
+                "kind": "approval" if kind == "approval" else "clarification",
+                "allowFreeText": bool(allow_free_text),
+                "done": False,
+            })
+            try:
+                return await asyncio.wait_for(asyncio.shield(future), timeout=max(30, timeout))
+            except asyncio.TimeoutError:
+                return None
+        finally:
+            self._pending_questions.pop(question_id, None)
 
     async def finish(self, text: str = "") -> None:
         """Send done:true if the turn is still open. Safe to call more than once."""
@@ -359,6 +417,7 @@ class UIBridge:
                         str(msg.get("sessionId") or "")[:80],
                         bool(msg.get("thinking")),
                         list(msg.get("attachments") or []) if isinstance(msg.get("attachments"), list) else [],
+                        str(msg.get("id") or "")[:120],
                     )
                 )
             elif kind == "cancel" and current and not current.done():
@@ -382,8 +441,10 @@ class UIBridge:
             elif kind == "music_state" and music_state:
                 await music_state(msg)
 
-    async def _turn(self, handler: Callable[..., Awaitable[Any]], text: str, session_id: str = "", thinking: bool = False, attachments: list[str] | None = None) -> None:
+    async def _turn(self, handler: Callable[..., Awaitable[Any]], text: str, session_id: str = "", thinking: bool = False, attachments: list[str] | None = None, turn_id: str = "") -> None:
+        turn_token = self._turn_context.set(turn_id[:120])
         try:
+            self.set_turn(turn_id)
             kwargs: dict[str, Any] = {}
             try:
                 signature = inspect.signature(handler)
@@ -394,6 +455,8 @@ class UIBridge:
                     kwargs["thinking"] = thinking
                 if has_varkw or "attachments" in signature.parameters:
                     kwargs["attachments"] = attachments or []
+                if has_varkw or "turn_id" in signature.parameters:
+                    kwargs["turn_id"] = turn_id
             except (TypeError, ValueError):
                 pass
             await handler(text, **kwargs)
@@ -403,7 +466,10 @@ class UIBridge:
             log.exception("agent handler failed")
             await self.emit(error=f"{type(e).__name__}: {e}")
         finally:
-            await self.finish()
+            try:
+                await self.finish()
+            finally:
+                self._turn_context.reset(turn_token)
 
 
 _default: Optional[UIBridge] = None

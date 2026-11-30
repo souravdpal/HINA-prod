@@ -36,7 +36,7 @@ function resolvePythonBin(scriptPath: string): string {
     path.resolve(process.cwd(), "../.venv/bin/python"),
   ];
   for (const bin of venvCandidates) {
-    if (fs.existsSync(bin)) return bin;
+    if (fs.existsSync(/* turbopackIgnore: true */ bin)) return bin;
   }
   return "python3";
 }

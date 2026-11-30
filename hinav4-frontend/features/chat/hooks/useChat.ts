@@ -11,6 +11,7 @@ export function useChat(config: ModelConfig) {
   const stateRef = useRef(state);
   const sock = useRef<ChatSocket | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const activeTurnIdRef = useRef("");
   useEffect(() => { cfg.current = config; stateRef.current = state; });
 
   useEffect(() => {
@@ -31,6 +32,9 @@ export function useChat(config: ModelConfig) {
       {
         onStatus: (status) => dispatch({ type: "connection", status }),
         onEvent: (event) => {
+          // Ignore late frames from a cancelled/previous turn so an old done
+          // event cannot close the current answer or overwrite its activity.
+          if (event.turnId && activeTurnIdRef.current && event.turnId !== activeTurnIdRef.current) return;
           if (event.type === "gateway_status") {
             const count = Number.isFinite(event.agentCount) ? Math.max(0, Math.floor(event.agentCount)) : null;
             dispatch({ type: "agent_status", count });
@@ -57,8 +61,17 @@ export function useChat(config: ModelConfig) {
     if (s.phase !== "idle" || s.connection !== "open" || s.agentCount === 0 || !sock.current) return false;
     const id = uid();
     if (!sock.current.send({ type: "user_message", id, text, sessionId, thinking, attachments } as Parameters<ChatSocket["send"]>[0])) return false;
+    activeTurnIdRef.current = id;
     const visibleText = text.replace(/^@(web-research|image-search)\s+/i, "");
     dispatch({ type: "send", id, text: visibleText, requestText: text === visibleText ? undefined : text, attachments });
+    return true;
+  }, []);
+
+  const answerQuestion = useCallback((questionId: string, answer: string) => {
+    const turnId = activeTurnIdRef.current;
+    if (!turnId || !questionId || !answer.trim() || stateRef.current.phase !== "awaiting_input" || !sock.current) return false;
+    if (!sock.current.send({ type: "question_answer", turnId, questionId, answer: answer.trim() })) return false;
+    dispatch({ type: "question_answered", questionId, answer: answer.trim() });
     return true;
   }, []);
 
@@ -252,6 +265,7 @@ export function useChat(config: ModelConfig) {
   return {
     state,
     send,
+    answerQuestion,
     stop,
     clear,
     restore,

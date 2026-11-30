@@ -24,7 +24,7 @@ _FINAL_LABEL_RE = re.compile(r"^\s*(?:final(?:\s+answer)?|answer)\s*:\s*", re.IG
 _ACTION_ANNOUNCEMENT_RE = re.compile(
     r"^\s*(?:(?:first|then|now|sure|okay|alright)[,!\s]+)?"
     r"(?:(?:(?:i['’]ll|i will|let me|i am going to|i['’]m going to|let['’]s)\s+(?:now\s+)?"
-    r"(?:try(?:\s+to)?\s+)?(?:search(?: for)?|look up|looking into|find|check|browse|fetch|run|execute|open|download|generate|create|build|start|stage|inspect|read|list|extract|verify|test|install|query|retrieve|pull|think(?: it through)?|reason|plan|consider)\b)"
+    r"(?:try(?:\s+to)?\s+)?(?:search(?: for)?|look up|looking into|find|check|browse|fetch|run|execute|open|download|generate|create|build|design|draft|outline|implement|prepare|write|start|stage|inspect|read|list|extract|verify|test|install|query|retrieve|pull|think(?: it through)?|reason|plan|consider)\b)"
     r"|(?:searching(?: for)?|looking up|looking into|checking|browsing|fetching|running|starting|thinking(?: through)?|planning)\b)",
     re.IGNORECASE,
 )
@@ -100,7 +100,7 @@ def _normalize_links(raw_links: Any) -> List[Dict[str, str]]:
     return out[:6]
 
 
-def _normalize_images(raw_images: Any, limit: int = 20) -> List[Dict[str, str]]:
+def _normalize_images(raw_images: Any, limit: Optional[int] = None) -> List[Dict[str, str]]:
     if not isinstance(raw_images, list):
         return []
     out: List[Dict[str, str]] = []
@@ -117,7 +117,7 @@ def _normalize_images(raw_images: Any, limit: int = 20) -> List[Dict[str, str]]:
             continue
         seen.add(url)
         out.append({"url": url, "alt": alt})
-    return out[:limit]
+    return out if limit is None else out[:max(0, limit)]
 
 
 def _normalize_ui_send_args(
@@ -158,7 +158,7 @@ def _build_tool_calling_prompt(base_system: str, tools: List[Dict[str, Any]]) ->
         f"{base_system}\n\n"
         "## Dedicated UI Server (`hina-ui`)\n"
         "The `ui_send` tool is hosted on the `hina-ui` MCP server (`web-research` handles web search, "
-        "`image-search` handles Bing image search, and `music` handles playback). Use `ui_send` to push status updates, markdown `text`, `links`, `images`, "
+        "`image-search` handles Bing image searches and page scraping, and `music` handles playback). Use `ui_send` to push status updates, markdown `text`, `links`, `images`, "
         "`tables`, or `artifacts`, and call `ui_send(..., done=True)` once your final answer is ready.\n\n"
         "## Available Tools\n"
         f"{tools_json}\n\n"
@@ -231,8 +231,11 @@ def _contains_unparsed_tool_markup(raw_text: str) -> bool:
 
 
 def _is_unfulfilled_action_announcement(raw_text: str) -> bool:
-    """Identify a tool-work promise that contains no actual tool call."""
-    return bool(_ACTION_ANNOUNCEMENT_RE.search(raw_text or ""))
+    """Identify a short tool-work promise that contains no actual answer or code."""
+    text = (raw_text or "").strip()
+    if not text or len(text) > 220 or "```" in text or "\n\n" in text:
+        return False
+    return bool(_ACTION_ANNOUNCEMENT_RE.search(text))
 
 
 def _parse_tool_payload(raw_output: Any) -> Any:
@@ -293,6 +296,19 @@ def _bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(parsed, maximum))
 
 
+def _head_tail_stdout(stdout: str, max_chars: int = 6000) -> str:
+    if len(stdout) <= max_chars:
+        return stdout
+    half = max(500, (max_chars - 240) // 2)
+    total_lines = stdout.count("\n") + 1
+    notice = (
+        f"\n\n[... OUTPUT TRUNCATED: showed first {half:,} and last {half:,} of "
+        f"{len(stdout):,} chars ({total_lines:,} lines). Use `grep -n` or `sed -n 'start,endp' <file>` "
+        f"to inspect middle/specific lines ...]\n\n"
+    )
+    return stdout[:half] + notice + stdout[-half:]
+
+
 def _compact_tool_observation(
     tool_name: str,
     raw_output: Any,
@@ -346,10 +362,12 @@ def _compact_tool_observation(
                 **({"self_test_marker": self_test_passed} if self_test_required else {}),
             }
             observation["output"] = {
+                "workspace": str(parsed.get("workspace") or parsed.get("container") or "Hina shared workspace"),
+                "cwd": str(parsed.get("cwd") or "/workspace"),
                 "exit_code": exit_code,
                 "command": command[:500],
-                "stdout": stdout[:1200],
-                "stderr": stderr[-800:],
+                "stdout": _head_tail_stdout(stdout, 6000),
+                "stderr": stderr[-1200:],
                 "verification": checks,
             }
             observation["ok"] = bool(ok and execution_ok)
@@ -358,8 +376,13 @@ def _compact_tool_observation(
                     (line.strip() for line in stderr.splitlines() if _DOCKER_FATAL_STDERR_RE.search(line)),
                     "",
                 )
+                stderr_detail = " ".join(line.strip() for line in stderr.splitlines() if line.strip())[:220]
                 reason = "The self-test did not report SELF_TEST_OK." if self_test_required and not self_test_passed else ""
-                observation["error"] = (explicit_error or fatal_line or reason or f"Command exited with code {exit_code}.")[:280]
+                failure_detail = (
+                    f"Command exited with code {exit_code}: {stderr_detail}"
+                    if exit_code not in (None, 0) and stderr_detail else ""
+                )
+                observation["error"] = (explicit_error or fatal_line or reason or failure_detail or f"Command exited with code {exit_code}.")[:280]
             else:
                 first_line = next((line.strip() for line in stdout.splitlines() if line.strip()), "")
                 observation["summary"] = str(parsed.get("summary") or first_line or "Command completed with no output.")[:1200]
@@ -457,11 +480,19 @@ def _compact_tool_observation(
             images.append({
                 "url": url[:700], "alt": str(item.get("alt") or item.get("title") or "Image result")[:180],
                 "source_page_url": str(item.get("source_page_url") or item.get("source_page") or "")[:500],
+                "provider": str(item.get("provider") or "")[:40],
             })
-            if len(images) >= 20:
-                break
         if images:
             observation["images"] = images
+            if tool_name == "search_images":
+                image_sources = [
+                    {"url": image["source_page_url"], "title": image["alt"] or "Image source"}
+                    for image in images if image.get("source_page_url")
+                ]
+                observation["links"] = _normalize_links([*observation.get("links", []), *image_sources])[:12]
+                providers = parsed.get("providers")
+                if isinstance(providers, dict):
+                    observation["provider_status"] = providers
         if tool_name == "read_website":
             if isinstance(parsed.get("title"), str):
                 observation["title"] = parsed["title"][:180]
@@ -473,12 +504,18 @@ def _compact_tool_observation(
             content = parsed.get("content")
             if isinstance(content, str) and content.strip():
                 observation["summary"] = content.strip()[:1400]
+        elif tool_name == "scrape_images_from_url":
+            observation["summary"] = f"Collected {len(images)} image URL(s) from the specified page."
         elif tool_name in {"play_music", "pause_music", "stop_music"}:
             text_value = str(parsed.get("summary") or parsed.get("text") or "").strip()
             observation["summary"] = text_value[:240] if text_value else "Music action completed."
         elif tool_name == "search_images" and not observation.get("summary"):
             count = parsed.get("count")
             observation["summary"] = f"{count if isinstance(count, int) else len(images)} image results returned."
+        if not any(key in observation for key in ("summary", "findings", "links", "matches", "images", "output")):
+            observation["summary"] = json.dumps(parsed, ensure_ascii=False, default=str)[:3500]
+    elif isinstance(parsed, list):
+        observation["summary"] = json.dumps(parsed[:20], ensure_ascii=False, default=str)[:3500]
     else:
         text_value = str(parsed or "").strip()
         if text_value:
@@ -493,14 +530,15 @@ def _compact_tool_observation(
             elif tool_name == "pause_music" and "no active music playback session" in text_value.lower():
                 observation["summary"] = "There is no active music session to control."
             else:
-                observation["summary"] = text_value[:1200]
+                observation["summary"] = text_value[:3500]
+    max_encoded = 7500 if tool_name in {"docker_session_exec", "docker_run_test"} else 4000
     encoded = json.dumps(observation, ensure_ascii=False, default=str)
-    if len(encoded) > 2300:
+    if len(encoded) > max_encoded:
         if isinstance(observation.get("summary"), str):
-            observation["summary"] = observation["summary"][:850] + " …"
+            observation["summary"] = observation["summary"][:1200] + " …"
         if isinstance(observation.get("links"), list):
             observation["links"] = observation["links"][:4]
         encoded = json.dumps(observation, ensure_ascii=False, default=str)
-        if len(encoded) > 2300:
-            observation["summary"] = str(observation.get("summary") or "")[:500]
+        if len(encoded) > max_encoded:
+            observation["summary"] = str(observation.get("summary") or "")[:600]
     return observation

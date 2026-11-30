@@ -16,7 +16,7 @@ export interface LinkItem { url: string; title?: string; description?: string }
 export interface MusicTrack { videoId: string; title: string; url: string; artist?: string; duration?: number }
 export type MusicPlayerState = "loading" | "playing" | "paused" | "buffering" | "blocked" | "error" | "ended" | "stopped";
 
-type Frame<T> = T & { done?: boolean };
+type Frame<T> = T & { done?: boolean; turnId?: string };
 
 export type ServerEvent = Frame<
   | { type: "gateway_status"; agentCount: number }
@@ -26,6 +26,7 @@ export type ServerEvent = Frame<
   | { type: "music_search_result"; query: string; tracks: MusicTrack[]; recommendations?: MusicTrack[]; offset?: number; hasMore?: boolean; append?: boolean; error?: string }
   | { type: "music_recommendations_result"; tracks: MusicTrack[]; offset?: number; hasMore?: boolean; append?: boolean; error?: string }
   | { type: "text"; blockId?: string; delta: string }
+  | { type: "question"; questionId: string; prompt: string; options: string[]; kind: "clarification" | "approval"; allowFreeText?: boolean }
   | { type: "tool_call"; callId: string; name: string; args?: Record<string, unknown> }
   | { type: "tool_result"; callId: string; name?: string; ok?: boolean; summary?: string; output?: unknown }
   | { type: "table"; id?: string; title?: string; columns: string[]; rows: Array<Array<string | number | null>> }
@@ -39,6 +40,7 @@ export type ServerEvent = Frame<
 /** browser -> server */
 export type ClientMessage =
   | { type: "user_message"; id: string; text: string; sessionId?: string }
+  | { type: "question_answer"; turnId: string; questionId: string; answer: string }
   | { type: "music_control"; action: "next" | "previous" | "sync" | "play" | "search" | "recommendations"; videoId?: string; query?: string; offset?: number; limit?: number; append?: boolean }
   | { type: "music_state"; state: MusicPlayerState; videoId: string; commandId: number; currentTime: number; duration: number | null; errorMessage?: string; ytErrorCode?: number }
   | { type: "cancel" };

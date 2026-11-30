@@ -1,15 +1,16 @@
-"""Persistent session-scoped Docker workspace + ephemeral test sandbox for Hina."""
+"""Persistent Hina workspace executed on the host through bubblewrap."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import sys
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -28,28 +29,57 @@ from subhelper.hina_ui import get_bridge  # noqa: E402
 
 OUTPUT_DIR = PYTHON_DIR / "outputs"
 UPLOAD_DIR = PYTHON_DIR / "uploads"
-_SAFE_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,100}(?::[A-Za-z0-9._-]{1,40})?$")
-_SAFE_RELPATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$")
+WORKSPACE_ROOT = Path(os.environ.get("HINA_WORKSPACE_ROOT", PYTHON_DIR / "data" / "workspaces")).resolve()
+HINA_VENV = (PYTHON_DIR / "hinav4").resolve()
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,119}$")
+_SAFE_RELPATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,180}$")
 _FATAL_STDERR_RE = re.compile(
-    r"\b(?:no such file or directory|cannot find|cannot open|can't open|cannot stat|cannot access|"
-    r"can't access|command not found|permission denied|operation not permitted|not a directory|"
-    r"is a directory|no space left on device|disk quota exceeded|modulenotfounderror|syntaxerror)\b|"
-    r"traceback \(most recent call last\)|\bfatal:",
-    re.IGNORECASE,
+    r"\b(?:no such file or directory|cannot find|cannot open|cannot stat|cannot access|command not found|"
+    r"permission denied|operation not permitted|not a directory|is a directory|no space left|"
+    r"modulenotfounderror|syntaxerror)\b|traceback \(most recent call last\)|\bfatal:", re.I,
+)
+_RISKY_COMMANDS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:sudo|doas)\b|(?:^|[;&|]\s*)su\s+-c\b", re.I), "a privileged command"),
+    (re.compile(r"\brm\s+(?:-[a-z]*[rf][a-z]*[rf][a-z]*|--recursive\b[^;&|]*--force\b|--force\b[^;&|]*--recursive\b)", re.I), "recursive forced deletion"),
+    (re.compile(r"\bfind\b[^;&|]*\s-delete\b", re.I), "bulk file deletion"),
+    (re.compile(r"\bgit\s+clean\b[^;&|]*-[a-z]*f|\bgit\s+reset\b[^;&|]*--hard\b", re.I), "destructive Git cleanup"),
+    (re.compile(r"\b(?:mkfs(?:\.[\w-]+)?|wipefs|fdisk|parted|shred)\b|\bdd\b[^;&|]*\bof\s*=\s*/dev/", re.I), "disk or device modification"),
+    (re.compile(r"\b(?:shutdown|reboot|poweroff|halt)\b|\bsystemctl\s+(?:poweroff|reboot|halt)\b", re.I), "system power control"),
+    (re.compile(r"\b(?:chmod|chown)\b[^;&|]*\s-R\b", re.I), "recursive permission or ownership changes"),
+    (re.compile(r"\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", re.I), "running downloaded code directly in a shell"),
 )
 
-mcp = ServerClass("Docker Sandbox")
+mcp = ServerClass("Hina Bubblewrap Workspace")
+
+
+def _session_workspace_path(session_id: str = "") -> Path:
+    identity = (session_id or os.environ.get("HINA_SESSION_ID") or "default").strip()[:160]
+    workspace_name = hashlib.sha256(identity.encode("utf-8", "replace")).hexdigest()[:24] if os.environ.get("HINA_WORKSPACE_PER_CHAT", "1") != "0" else "default"
+    WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+    root = WORKSPACE_ROOT.resolve()
+    path = root / workspace_name
+    if path.is_symlink():
+        raise ValueError("The workspace directory cannot be a symbolic link.")
+    try:
+        path.relative_to(root)
+    except ValueError as error:
+        raise ValueError("The workspace path escaped its storage root.") from error
+    if path.exists() and not path.is_dir():
+        raise ValueError("The workspace path exists but is not a directory.")
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o700)
+    return path
 
 
 def _safe_host_file(filename: str) -> Path | None:
-    clean = Path(filename).name.strip()
-    if not clean:
+    raw = str(filename or "").strip().replace("\\", "/")
+    if not raw or "/" in raw:
         return None
-    for root in (OUTPUT_DIR, UPLOAD_DIR):
-        candidate = (root / clean).resolve()
+    for root in (OUTPUT_DIR, UPLOAD_DIR, WORKSPACE_ROOT / "default"):
+        base = root.resolve()
+        candidate = (base / raw).resolve()
         try:
-            candidate.relative_to(root.resolve())
+            candidate.relative_to(base)
         except ValueError:
             continue
         if candidate.is_file():
@@ -57,416 +87,423 @@ def _safe_host_file(filename: str) -> Path | None:
     return None
 
 
-def _run_docker(args: list[str], *, timeout: int = 20) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["docker", *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+def _safe_workspace_relative_path(filename: str) -> str | None:
+    value = str(filename or "").strip().replace("\\", "/")
+    if value.startswith("/workspace/"):
+        value = value[len("/workspace/"):]
+    elif value.startswith("/"):
+        return None
+    parts = value.split("/")
+    if not parts or len(parts) > 16 or any(
+        not part or part in {".", ".."} or not _SAFE_NAME_RE.fullmatch(part) for part in parts
+    ):
+        return None
+    return "/".join(parts)
 
 
 def _verify_execution(exit_code: int | None, stderr: str, run_error: str) -> dict[str, Any]:
-    """Check execution evidence; a zero exit status cannot override explicit shell errors."""
-    fatal_stderr = _FATAL_STDERR_RE.search(stderr or "")
-    reasons = []
-    if run_error:
-        reasons.append(run_error)
-    if exit_code != 0:
-        reasons.append(f"Command exited with code {exit_code}.")
-    if fatal_stderr:
-        line = next(
-            (line.strip() for line in (stderr or "").splitlines() if _FATAL_STDERR_RE.search(line)),
-            fatal_stderr.group(0),
-        )
+    fatal = _FATAL_STDERR_RE.search(stderr or "")
+    reasons = [value for value in (run_error, f"Command exited with code {exit_code}." if exit_code != 0 else "") if value]
+    if fatal:
+        line = next((line.strip() for line in stderr.splitlines() if _FATAL_STDERR_RE.search(line)), fatal.group(0))
         reasons.append(line[:220])
     return {
         "ok": not reasons,
         "checks": {
             "exit_code_zero": exit_code == 0,
             "no_timeout_or_runner_error": not bool(run_error),
-            "no_fatal_stderr": fatal_stderr is None,
+            "no_fatal_stderr": fatal is None,
         },
         "reason": " ".join(dict.fromkeys(reasons))[:300],
     }
 
 
-_ACTIVE_DISTRO_FILE = Path("/tmp/hina_active_distro.txt")
-_DISTRO_IMAGES = {
-    "arch": ("hina-arch:latest", "archlinux:latest"),
-    "debian": ("hina-base:latest", "python:3.12-slim"),
-    "ubuntu": ("hina-base:latest", "ubuntu:24.04"),
-    "fedora": ("fedora:latest", "fedora:latest"),
-}
+def _risky_command_reason(command: str) -> str:
+    for pattern, reason in _RISKY_COMMANDS:
+        if pattern.search(command):
+            return reason
+    return ""
 
 
-def _image_exists(tag: str) -> bool:
-    return _run_docker(["image", "inspect", tag], timeout=5).returncode == 0
-
-
-def _pick_image_for_distro(distro: str) -> str:
-    preferred, fallback = _DISTRO_IMAGES.get(distro, ("hina-base:latest", "python:3.12-slim"))
-    return preferred if _image_exists(preferred) else fallback
-
-
-def _get_active_distro() -> str:
-    try:
-        val = _ACTIVE_DISTRO_FILE.read_text(encoding="utf-8").strip().lower()
-        if val in _DISTRO_IMAGES:
-            return val
-    except OSError:
-        pass
-    return "debian"
-
-
-def _set_active_distro(distro: str) -> str:
-    clean = distro.strip().lower()
-    if clean not in _DISTRO_IMAGES:
-        clean = "debian"
-    _ACTIVE_DISTRO_FILE.write_text(clean, encoding="utf-8")
-    return clean
-
-
-def _session_container_name(session_id: str = "", distro: str = "") -> str:
-    d = (distro or _get_active_distro()).strip().lower()
-    if d == "debian":
-        return "hina-workplace"
-    return f"hina-workplace-{d}"
-
-
-def _choose_default_image(command: str = "", filename: str = "") -> str:
-    lower_cmd = (command or "").lower()
-    suffix = Path(filename or "").suffix.lower()
-    if suffix in {".js", ".mjs", ".ts", ".tsx"} or "node " in lower_cmd or "npm " in lower_cmd:
-        return "node:22-alpine"
-    if suffix == ".go" or "go " in lower_cmd:
-        return "golang:1.23-alpine"
-    if suffix in {".sh", ".bash", ".zsh"} or "bash " in lower_cmd or lower_cmd.startswith("bash"):
-        return "debian:bookworm-slim"
-    return "python:3.12-slim"
-
-
-def _ensure_session_container(session_id: str = "", image: str = "", distro: str = "") -> tuple[bool, str, str]:
-    """Return (ok, container_name, error_or_status)."""
-    if not shutil.which("docker"):
-        return False, "", "Docker CLI is not installed on this system."
-    active_distro = _set_active_distro(distro) if distro else _get_active_distro()
-    container_name = _session_container_name(session_id, active_distro)
-    inspect_proc = _run_docker(["inspect", "-f", "{{.State.Running}}", container_name], timeout=8)
-    if inspect_proc.returncode == 0:
-        if inspect_proc.stdout.strip().lower() == "true":
-            return True, container_name, "reused"
-        start_proc = _run_docker(["start", container_name], timeout=12)
-        if start_proc.returncode == 0:
-            return True, container_name, "restarted"
-        _run_docker(["rm", "-f", container_name], timeout=10)
-
-    chosen_image = (image or "").strip() or _pick_image_for_distro(active_distro)
-    if not _SAFE_IMAGE_RE.fullmatch(chosen_image):
-        return False, container_name, "Invalid Docker image name."
-
-    daemon_check = _run_docker(["info", "--format", "{{.ServerVersion}}"], timeout=8)
-    if daemon_check.returncode != 0:
-        err = (daemon_check.stderr or daemon_check.stdout or "Docker daemon unreachable.").strip().splitlines()[0][:200]
-        return False, container_name, f"Docker daemon unavailable: {err}"
-
-    create_proc = _run_docker(
-        [
-            "run", "-d",
-            "--name", container_name,
-            "--network", os.environ.get("HINA_DOCKER_NETWORK", "bridge"),
-            "--memory", "512m",
-            "--cpus", "1",
-            "--pids-limit", "128",
-            "--workdir", "/workspace",
-            "--label", "hina.workspace=true",
-            "--label", f"hina.session={session_id or 'default'}",
-            chosen_image,
-            "sh", "-lc", "mkdir -p /workspace && sleep infinity",
-        ],
-        timeout=30,
-    )
-    if create_proc.returncode != 0:
-        err = (create_proc.stderr or create_proc.stdout or "Failed to start workspace container.").strip().splitlines()[0][:200]
-        return False, container_name, err
-    return True, container_name, "created"
-
-
-def _copy_files_into_container(container_name: str, filename: str = "", files: Any = None) -> list[str]:
-    copied: list[str] = []
-    extra_files: dict[str, str] = {}
-    extra_host_names: list[str] = []
-
+def _parse_files(files: Any) -> tuple[dict[str, str], list[str]]:
+    text_files: dict[str, str] = {}
+    host_files: list[str] = []
     if isinstance(files, str):
-        raw = files.strip()
-        if raw.startswith("{") or raw.startswith("["):
-            try:
-                files = json.loads(raw)
-            except json.JSONDecodeError:
-                files = [p.strip() for p in raw.split(",") if p.strip()]
-        elif raw:
-            files = [p.strip() for p in raw.split(",") if p.strip()]
-
+        try:
+            files = json.loads(files)
+        except json.JSONDecodeError:
+            files = [part.strip() for part in files.split(",") if part.strip()]
     if isinstance(files, dict):
-        extra_files = {str(k): str(v) for k, v in files.items() if isinstance(k, str) and isinstance(v, str)}
+        text_files = {str(name): value for name, value in files.items() if isinstance(value, str)}
     elif isinstance(files, list):
-        extra_host_names = [str(item).strip() for item in files if isinstance(item, str) and item.strip()]
-
-    host_names = list(dict.fromkeys(name for name in ([filename] if filename else []) + extra_host_names if name))
-    missing_files: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="hina-stage-") as workdir:
-        work_path = Path(workdir)
-        for name in host_names:
-            host_file = _safe_host_file(name)
-            if host_file:
-                shutil.copy2(host_file, work_path / host_file.name)
-                if host_file.name not in copied:
-                    copied.append(host_file.name)
-            else:
-                missing_files.append(Path(name).name)
-        for rel_path, content in extra_files.items():
-            normalized = rel_path.strip().lstrip("/")
-            if ".." in normalized.split("/") or not _SAFE_RELPATH_RE.fullmatch(normalized):
-                raise ValueError(f"Unsafe workspace path: {rel_path[:120]}")
-            target = (work_path / normalized).resolve()
-            try:
-                target.relative_to(work_path.resolve())
-            except ValueError:
-                raise ValueError(f"Workspace path escaped its root: {rel_path[:120]}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            copied.append(normalized)
-        if missing_files:
-            raise FileNotFoundError("Could not stage uploaded file(s) from outputs/uploads: " + ", ".join(missing_files[:8]))
-        if copied:
-            result = _run_docker(["cp", f"{workdir}/.", f"{container_name}:/workspace"], timeout=15)
-            if result.returncode != 0:
-                detail = (result.stderr or result.stdout or "Docker could not copy files into /workspace.").strip().splitlines()[0]
-                raise RuntimeError(detail[:240])
-    return copied
+        host_files = [item.strip() for item in files if isinstance(item, str) and item.strip()]
+    return text_files, host_files
 
 
-def cleanup_turn_containers(turn_id: str) -> list[str]:
-    """Force-remove ephemeral containers labeled with the given turn_id."""
-    if not turn_id or not shutil.which("docker"):
+def _stage_files(workspace: Path, filename: str = "", files: Any = None) -> list[str]:
+    text_files, host_files = _parse_files(files)
+    if filename:
+        host_files.insert(0, filename)
+    ready: list[str] = []
+    for name in dict.fromkeys(host_files):
+        basename = Path(name).name
+        source = _safe_host_file(basename)
+        destination = workspace / basename
+        if destination.is_symlink():
+            raise ValueError(f"Refusing to stage over a symbolic link in the workspace: {basename!r}.")
+        if source is None:
+            if destination.is_file():
+                ready.append(basename)
+                continue
+            raise FileNotFoundError(f"File {basename!r} was not found in app storage or Hina's workspace.")
+        if source.resolve() == destination.resolve() or (
+            destination.is_file() and destination.stat().st_size == source.stat().st_size
+            and destination.read_bytes() == source.read_bytes()
+        ):
+            ready.append(basename)
+            continue
+        shutil.copy2(source, destination)
+        destination.chmod(0o600)
+        ready.append(basename)
+    for raw_name, content in text_files.items():
+        relative = _safe_workspace_relative_path(raw_name)
+        if relative is None:
+            raise ValueError(f"Unsafe workspace path: {raw_name[:120]}")
+        target = (workspace / relative).resolve()
+        try:
+            target.relative_to(workspace.resolve())
+        except ValueError as error:
+            raise ValueError(f"Workspace path escaped its root: {raw_name[:120]}") from error
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        ready.append(relative)
+    return list(dict.fromkeys(ready))
+
+
+def _masked_paths() -> list[str]:
+    home = Path.home()
+    candidates = [
+        home / ".ssh", home / ".aws", home / ".azure", home / ".kube", home / ".docker",
+        home / ".gnupg", home / ".codex", home / ".config" / "gcloud",
+        home / ".config" / "gh", home / ".local" / "share" / "keyrings",
+    ]
+    return [str(path) for path in candidates if path.is_dir()]
+
+
+def _masked_secret_files() -> list[str]:
+    home = Path.home()
+    repo = PYTHON_DIR.parent
+    candidates = [
+        home / ".netrc", home / ".npmrc", home / ".pypirc", home / ".git-credentials",
+        home / ".env", repo / ".env", PYTHON_DIR / ".env", PYTHON_DIR / "mcp_helper" / ".env",
+    ]
+    for directory in (home, repo, PYTHON_DIR, PYTHON_DIR / "mcp_helper"):
+        candidates.extend(directory.glob(".env.*"))
+    return [str(path.resolve()) for path in candidates if path.is_file()]
+
+
+def _approved_host_write_targets(raw_paths: Any, workspace: Path) -> list[Path]:
+    """Validate explicit host folders requested for one approved command."""
+    if raw_paths in (None, "", []):
         return []
+    if isinstance(raw_paths, str):
+        raw_paths = [raw_paths]
+    if not isinstance(raw_paths, list) or len(raw_paths) > 8:
+        raise ValueError("Request at most eight host folders for approval.")
+    protected = [Path(path).resolve() for path in _masked_paths()]
+    protected_files = [Path(path).resolve() for path in _masked_secret_files()]
+    workspace_root = workspace.resolve()
+    targets: list[Path] = []
+    for raw in raw_paths:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        if any(ord(char) < 32 for char in value):
+            raise ValueError("Host paths cannot contain control characters.")
+        requested = Path(value).expanduser()
+        if not requested.is_absolute() or requested.is_symlink() or not requested.exists():
+            raise ValueError(f"Host write access requires an existing absolute folder: {value[:160]}")
+        target = requested.resolve(strict=True)
+        if not target.is_dir() or target == Path("/"):
+            raise ValueError("Host write approval applies to existing folders only; the filesystem root is not allowed.")
+        if target == workspace_root or workspace_root in target.parents:
+            raise ValueError("The Hina workspace is already writable; do not request separate host access for it.")
+        if any(target == item or item in target.parents for item in protected + protected_files):
+            raise ValueError("Credential and private application-data folders cannot be granted to a command.")
+        targets.append(target)
+    return list(dict.fromkeys(targets))
+
+
+def _resource_limits(timeout_sec: int):
+    def apply() -> None:
+        resource.setrlimit(resource.RLIMIT_CPU, (timeout_sec, timeout_sec + 1))
+        resource.setrlimit(resource.RLIMIT_AS, (4 * 1024**3, 4 * 1024**3))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (512 * 1024**2, 512 * 1024**2))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    return apply
+
+
+def _bubblewrap_command(
+    workspace: Path, command: str, network_access: bool, host_write_fds: list[tuple[int, str]] | None = None,
+) -> list[str]:
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise FileNotFoundError("Bubblewrap (bwrap) is not installed. Install bubblewrap to enable the isolated workspace.")
+    args = [bwrap]
+    for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/var", "/home", "/srv", "/mnt", "/media"):
+        if Path(path).exists():
+            args.extend(["--ro-bind", path, path])
+    args.extend([
+        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
+        "--dir", "/workspace", "--bind", str(workspace), "/workspace", "--chdir", "/workspace",
+        "--unshare-pid", "--new-session", "--die-with-parent", "--clearenv",
+        "--setenv", "PATH", f"{HINA_VENV}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "--setenv", "VIRTUAL_ENV", str(HINA_VENV),
+        "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "PYTHONUNBUFFERED", "1",
+    ])
+    for fd, target in host_write_fds or []:
+        args.extend(["--bind-fd", str(fd), str(target)])
+    if not network_access:
+        args.append("--unshare-net")
+    else:
+        resolv = Path("/etc/resolv.conf")
+        if resolv.is_symlink():
+            resolved = resolv.resolve()
+            if resolved.is_file() and str(resolved).startswith("/run/"):
+                args.extend(["--ro-bind", str(resolved.parent), str(resolved.parent)])
+    for path in _masked_paths():
+        args.extend(["--tmpfs", path])
+    for path in _masked_secret_files():
+        args.extend(["--ro-bind", "/dev/null", path])
+    args.extend(["--", "/bin/sh", "-lc", command])
+    return args
+
+
+async def _approve_risky_command(command: str, reason: str, turn_id: str = "") -> bool:
+    bridge = get_bridge()
+    bridge.set_turn(turn_id)
+    choice = await bridge.ask_user(
+        f"This command could cause {reason}. Run it once?\n\n{command[:700]}",
+        ["Run this command once", "Cancel command"],
+        kind="approval",
+    )
+    return choice == "Run this command once"
+
+
+async def _approve_host_writes(paths: list[Path]) -> bool:
+    if not paths:
+        return True
+    bridge = get_bridge()
+    listed = "\n".join(f"• {path}" for path in paths)
+    choice = await bridge.ask_user(
+        "Allow this command to make persistent changes in these host folders?\n" + listed,
+        ["Allow these folders once", "Keep host folders read-only"],
+        kind="approval",
+    )
+    return choice == "Allow these folders once"
+
+
+async def _run_workspace_command(
+    command: str,
+    session_id: str = "",
+    filename: str = "",
+    files: Any = None,
+    timeout_sec: int = 30,
+    network_access: bool = True,
+    host_write_paths: Any = None,
+    turn_id: str = "",
+) -> str:
+    cleaned = (command or "").strip()
+    if not cleaned:
+        raise ValueError("command must not be empty")
+    timeout_sec = max(2, min(120, int(timeout_sec or 30)))
+    risky_reason = _risky_command_reason(cleaned)
+    if risky_reason and not await _approve_risky_command(cleaned, risky_reason, turn_id):
+        detail = "The command was cancelled because approval was not granted."
+        return json.dumps({"ok": False, "workspace": "/workspace", "cwd": "/workspace", "command": cleaned,
+                           "exit_code": 126, "stdout": "", "stderr": detail,
+                           "verification": _verify_execution(126, "", detail), "error": detail}, ensure_ascii=False)
+    workspace = _session_workspace_path(session_id)
     try:
-        listed = _run_docker(["ps", "-aq", "--filter", f"label=hina.turn={turn_id}"], timeout=8)
-        ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
-        if ids:
-            _run_docker(["rm", "-f", *ids], timeout=12)
-        return ids
-    except Exception:
-        return []
+        host_write_targets = _approved_host_write_targets(host_write_paths, workspace)
+    except (OSError, RuntimeError, ValueError) as error:
+        detail = str(error).splitlines()[0][:240]
+        return json.dumps({"ok": False, "workspace": "/workspace", "cwd": "/workspace", "command": cleaned,
+                           "exit_code": 2, "stdout": "", "stderr": detail,
+                           "verification": _verify_execution(2, detail, ""), "error": detail}, ensure_ascii=False)
+    try:
+        copied = await asyncio.to_thread(_stage_files, workspace, filename, files) if (filename or files) else []
+    except (OSError, RuntimeError, ValueError) as error:
+        detail = str(error).splitlines()[0][:240]
+        return json.dumps({"ok": False, "workspace": "/workspace", "cwd": "/workspace", "command": cleaned,
+                           "exit_code": 2, "stdout": "", "stderr": detail,
+                           "verification": _verify_execution(2, detail, ""), "error": detail}, ensure_ascii=False)
+
+    bridge = get_bridge()
+    bridge.set_turn(turn_id)
+    network_enabled = bool(network_access)
+    approved_host_writes = await _approve_host_writes(host_write_targets)
+    if host_write_targets and not approved_host_writes:
+        return json.dumps({"ok": False, "workspace": "/workspace", "cwd": "/workspace", "command": cleaned,
+                           "exit_code": 126, "stdout": "", "stderr": "Host folder access was not approved.",
+                           "verification": _verify_execution(126, "", "Host folder access was not approved."),
+                           "error": "Host folder access was not approved."}, ensure_ascii=False)
+    call_id = uuid.uuid4().hex[:8]
+    await bridge.emit(status="Running a command in Hina's workspace…", icon="Terminal")
+    await bridge.send({"tool": {"id": call_id, "name": "docker_session_exec", "state": "running",
+                                "args": {"workspace": "/workspace", "cwd": "/workspace", "command": cleaned,
+                                         "network": "enabled" if network_enabled else "blocked",
+                                         "staged": copied[:12],
+                                         "host_write_paths": [str(path) for path in host_write_targets]}}})
+    stdout = ""
+    stderr = ""
+    exit_code: int | None = None
+    run_error = ""
+    host_write_fds: list[int] = []
+    try:
+        host_write_mounts: list[tuple[int, str]] = []
+        if HINA_VENV.is_dir():
+            venv_fd = os.open(HINA_VENV, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+            host_write_fds.append(venv_fd)
+            host_write_mounts.append((venv_fd, str(HINA_VENV)))
+        if approved_host_writes:
+            for path in host_write_targets:
+                fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+                host_write_fds.append(fd)
+                host_write_mounts.append((fd, str(path)))
+        argv = _bubblewrap_command(workspace, cleaned, network_enabled, host_write_mounts)
+        proc = await asyncio.to_thread(
+            subprocess.run, argv, capture_output=True, text=True, timeout=timeout_sec,
+            check=False, start_new_session=True, preexec_fn=_resource_limits(timeout_sec),
+            pass_fds=tuple(host_write_fds),
+            env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+        )
+        exit_code = proc.returncode
+        stdout = (proc.stdout or "")[:24_000]
+        stderr = (proc.stderr or "")[:6_000]
+    except subprocess.TimeoutExpired as error:
+        exit_code = 124
+        stdout = error.stdout[:8_000] if isinstance(error.stdout, str) else ""
+        stderr = error.stderr[:4_000] if isinstance(error.stderr, str) else ""
+        run_error = f"Command timed out after {timeout_sec} seconds."
+    except (OSError, subprocess.SubprocessError) as error:
+        exit_code = 127
+        stderr = str(error).splitlines()[0][:1000]
+        run_error = "The isolated command runner failed to start."
+    finally:
+        for fd in host_write_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    verification = _verify_execution(exit_code, stderr, run_error)
+    ok = bool(verification["ok"])
+    summary = (
+        f"Exit 0 · {(stdout.strip().splitlines()[0][:100] if stdout.strip() else 'Done')}"
+        if ok else str(verification["reason"] or f"Exit {exit_code}")
+    )
+    await bridge.send({"tool": {"id": call_id, "name": "docker_session_exec", "state": "ok" if ok else "error",
+                        "summary": summary[:160], "output": {"workspace": "/workspace", "cwd": "/workspace",
+                        "command": cleaned, "exit_code": exit_code, "stdout": stdout[:3000],
+                        "stderr": stderr[:2000], "verification": verification}}})
+    return json.dumps({"ok": ok, "workspace": "/workspace", "cwd": "/workspace", "staged_files": copied,
+                       "command": cleaned, "exit_code": exit_code, "stdout": stdout, "stderr": stderr,
+                       "verification": verification, "error": str(verification["reason"]) if not ok else ""},
+                      ensure_ascii=False)
 
 
 @mcp.tool()
-async def docker_stage_files(
-    filename: str = "",
-    files: Any = None,
-    session_id: str = "",
-    image: str = "",
-) -> str:
-    """Copy uploaded files from outputs/uploads into the same filename under the persistent /workspace; report missing files or copy failures."""
-    ok, container_name, state = await asyncio.to_thread(_ensure_session_container, session_id, image)
-    if not ok:
-        return json.dumps({"ok": False, "error": state}, ensure_ascii=False)
-    copied = await asyncio.to_thread(_copy_files_into_container, container_name, filename, files)
-    return json.dumps({
-        "ok": True,
-        "container": container_name,
-        "container_state": state,
-        "staged_files": copied,
-        "workspace_paths": [f"/workspace/{name}" for name in copied],
-        "summary": f"Staged {len(copied)} file(s) in {container_name}:/workspace.",
-    }, ensure_ascii=False)
+async def docker_stage_files(filename: str = "", files: Any = None, session_id: str = "", image: str = "", turn_id: str = "") -> str:
+    """Make uploaded or generated files available once in the persistent bubblewrap workspace at /workspace."""
+    workspace = await asyncio.to_thread(_session_workspace_path, session_id)
+    try:
+        copied = await asyncio.to_thread(_stage_files, workspace, filename, files)
+    except (OSError, ValueError) as error:
+        detail = str(error).splitlines()[0][:240]
+        return json.dumps({"ok": False, "staged_files": [], "error": detail, "summary": detail}, ensure_ascii=False)
+    bridge = get_bridge()
+    bridge.set_turn(turn_id)
+    return json.dumps({"ok": True, "workspace": "/workspace", "staged_files": copied,
+                       "workspace_paths": [f"/workspace/{name}" for name in copied],
+                        "summary": f"Workspace is ready; verified {len(copied)} file(s)."}, ensure_ascii=False)
 
 
 @mcp.tool()
 async def docker_session_exec(
-    command: str,
-    session_id: str = "",
-    filename: str = "",
-    files: Any = None,
-    image: str = "",
-    timeout_sec: int = 30,
+    command: str, session_id: str = "", filename: str = "", files: Any = None,
+    image: str = "", timeout_sec: int = 30, network_access: bool = True,
+    host_write_paths: Any = None,
+    turn_id: str = "",
 ) -> str:
-    """Run a shell command (ls, grep, sed -i, python, tests, etc.) inside the persistent session Docker container."""
-    cleaned_command = (command or "").strip()
-    if not cleaned_command:
-        raise ValueError("command must not be empty")
-    timeout_sec = max(5, min(90, int(timeout_sec or 30)))
+    """Run commands in Hina's persistent writable workspace using her Python virtual environment. Internet access is enabled by default. Commands that could cause major damage ask for approval; host folders stay read-only unless their exact paths are approved."""
+    return await _run_workspace_command(command, session_id, filename, files, timeout_sec, network_access, host_write_paths, turn_id)
 
-    bridge = get_bridge()
-    chosen_image = (image or "").strip()
-    ok, container_name, state = await asyncio.to_thread(_ensure_session_container, session_id, chosen_image)
-    if not ok:
-        return json.dumps({"ok": False, "error": state}, ensure_ascii=False)
 
-    copied = await asyncio.to_thread(_copy_files_into_container, container_name, filename, files) if (filename or files) else []
-
-    exec_id = uuid.uuid4().hex[:8]
-    await bridge.emit(status=f"Running in workspace container ({container_name})…", icon="Terminal")
-    await bridge.send({
-        "tool": {
-            "id": exec_id,
-            "name": "docker_session_exec",
-            "state": "running",
-            "args": {"container": container_name, "command": cleaned_command, "staged": copied[:12]},
-        }
-    })
-
-    stdout_text = ""
-    stderr_text = ""
-    exit_code: int | None = None
-    run_error = ""
+@mcp.tool()
+async def docker_export_file(container_path: str, output_filename: str = "", session_id: str = "", turn_id: str = "") -> str:
+    """Copy a workspace file into Hina's downloadable outputs folder when the user asks for a download."""
+    relative = _safe_workspace_relative_path(container_path)
+    if relative is None:
+        return json.dumps({"ok": False, "error": "The requested path must be inside /workspace."}, ensure_ascii=False)
+    workspace = _session_workspace_path(session_id)
+    source = (workspace / relative).resolve()
     try:
-        proc = await asyncio.to_thread(
-            _run_docker,
-            ["exec", container_name, "sh", "-lc", cleaned_command],
-            timeout=timeout_sec,
-        )
-        exit_code = proc.returncode
-        stdout_text = (proc.stdout or "")[:12_000]
-        stderr_text = (proc.stderr or "")[:6_000]
-    except subprocess.TimeoutExpired as timeout_exc:
-        exit_code = 124
-        stdout_text = (timeout_exc.stdout or "")[:8_000] if isinstance(timeout_exc.stdout, str) else ""
-        stderr_text = (timeout_exc.stderr or "")[:4_000] if isinstance(timeout_exc.stderr, str) else ""
-        run_error = f"Command timed out after {timeout_sec}s."
-
-    verification = _verify_execution(exit_code, stderr_text, run_error)
-    exec_ok = bool(verification["ok"])
-    summary = (
-        f"Exit 0 · {(stdout_text.strip().splitlines()[0][:100] if stdout_text.strip() else 'Done')}"
-        if exec_ok
-        else (str(verification["reason"]) or f"Exit {exit_code}: {(stderr_text or stdout_text).strip().splitlines()[0][:100]}")
-    )
-    await bridge.send({
-        "tool": {
-            "id": exec_id,
-            "name": "docker_session_exec",
-            "state": "ok" if exec_ok else "error",
-            "summary": summary[:160],
-            "output": {
-                "exit_code": exit_code,
-                "stdout": stdout_text[:3000],
-                "stderr": stderr_text[:2000],
-                "verification": verification,
-            },
-        }
-    })
-
-    return json.dumps({
-        "ok": exec_ok,
-        "container": container_name,
-        "container_state": state,
-        "staged_files": copied,
-        "command": cleaned_command,
-        "exit_code": exit_code,
-        "stdout": stdout_text,
-        "stderr": stderr_text,
-        "verification": verification,
-        "error": str(verification["reason"]) if not exec_ok else "",
-    }, ensure_ascii=False)
-
-
-@mcp.tool()
-async def docker_export_file(
-    container_path: str,
-    output_filename: str = "",
-    session_id: str = "",
-) -> str:
-    """Copy a file created or edited inside the session Docker container back to python/outputs for download."""
-    container_name = _session_container_name(session_id)
-    src = (container_path or "").strip()
-    if not src:
-        raise ValueError("container_path is required")
-    if not src.startswith("/"):
-        src = f"/workspace/{src}"
-    if ".." in src.split("/"):
-        raise ValueError("Invalid container_path")
-
-    target_name = (output_filename or Path(src).name).strip()
+        source.relative_to(workspace.resolve())
+    except ValueError:
+        return json.dumps({"ok": False, "error": "The requested path escaped the workspace."}, ensure_ascii=False)
+    if not source.is_file():
+        return json.dumps({"ok": False, "error": f"No file exists at /workspace/{relative}."}, ensure_ascii=False)
+    target_name = (output_filename or source.name).strip()
     if not _SAFE_NAME_RE.fullmatch(target_name):
-        raise ValueError("Invalid output_filename")
+        return json.dumps({"ok": False, "error": "Invalid output filename."}, ensure_ascii=False)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    host_dest = (OUTPUT_DIR / target_name).resolve()
-    if not host_dest.is_relative_to(OUTPUT_DIR.resolve()):
-        raise ValueError("Invalid destination path")
-
-    cp_proc = await asyncio.to_thread(_run_docker, ["cp", f"{container_name}:{src}", str(host_dest)], timeout=15)
-    if cp_proc.returncode != 0 or not host_dest.is_file():
-        err = (cp_proc.stderr or cp_proc.stdout or "Failed to copy file from container.").strip()[:200]
-        return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
-
-    return json.dumps({
-        "ok": True,
-        "filename": host_dest.name,
-        "file_name": host_dest.name,
-        "size_bytes": host_dest.stat().st_size,
-        "download_url": f"/api/outputs/{quote(host_dest.name)}",
-    }, ensure_ascii=False)
-
-
+    destination = (OUTPUT_DIR / target_name).resolve()
+    try:
+        destination.relative_to(OUTPUT_DIR.resolve())
+    except ValueError:
+        return json.dumps({"ok": False, "error": "Invalid output destination."}, ensure_ascii=False)
+    await asyncio.to_thread(shutil.copy2, source, destination)
+    return json.dumps({"ok": True, "filename": destination.name, "file_name": destination.name,
+                       "size_bytes": destination.stat().st_size,
+                       "download_url": f"/api/outputs/{quote(destination.name)}"}, ensure_ascii=False)
 
 
 @mcp.tool()
-async def docker_switch_distro(distro: str = "arch") -> str:
-    """Switch the active Docker workplace container to another Linux distro (arch, debian, ubuntu, fedora) and sync /workspace."""
-    target = (distro or "arch").strip().lower()
-    if target not in _DISTRO_IMAGES:
-        raise ValueError("Supported distros: arch, debian, ubuntu, fedora")
-    prev_container = _session_container_name("", _get_active_distro())
-    ok, new_container, state = await asyncio.to_thread(_ensure_session_container, "", "", target)
-    if not ok:
-        return json.dumps({"ok": False, "error": state}, ensure_ascii=False)
-    if prev_container != new_container:
-        with tempfile.TemporaryDirectory(prefix="hina-sync-") as tmp:
-            cp_out = await asyncio.to_thread(_run_docker, ["cp", f"{prev_container}:/workspace/.", tmp], timeout=15)
-            if cp_out.returncode == 0:
-                await asyncio.to_thread(_run_docker, ["cp", f"{tmp}/.", f"{new_container}:/workspace"], timeout=15)
-    return json.dumps({
-        "ok": True,
-        "distro": target,
-        "container": new_container,
-        "image": _pick_image_for_distro(target),
-        "state": state,
-        "summary": f"Switched active Docker workplace to {target} ({new_container}).",
-    }, ensure_ascii=False)
+async def docker_switch_distro(distro: str = "") -> str:
+    """Explain that Hina now runs in the host Linux environment and does not switch container distributions."""
+    return json.dumps({"ok": False, "error": "Distribution switching is not available in the host bubblewrap workspace."}, ensure_ascii=False)
 
 
 @mcp.tool()
-async def docker_destroy_session(session_id: str = "") -> str:
-    """Destroy the persistent session Docker container when the workspace is messed up or no longer needed."""
-    container_name = _session_container_name(session_id)
-    rm_proc = await asyncio.to_thread(_run_docker, ["rm", "-f", container_name], timeout=12)
-    return json.dumps({
-        "ok": rm_proc.returncode == 0,
-        "container": container_name,
-        "destroyed": rm_proc.returncode == 0,
-        "message": f"Container {container_name} destroyed." if rm_proc.returncode == 0 else (rm_proc.stderr or "Container not found.").strip()[:200],
-    }, ensure_ascii=False)
+async def docker_destroy_session(session_id: str = "", turn_id: str = "") -> str:
+    """Clear the current chat's Hina workspace only after the user confirms."""
+    workspace = _session_workspace_path(session_id)
+    bridge = get_bridge()
+    bridge.set_turn(turn_id)
+    choice = await bridge.ask_user(
+        "Clear every file in this chat's workspace? This cannot be undone.",
+        ["Clear the workspace", "Keep the files"],
+        kind="approval",
+    )
+    if choice != "Clear the workspace":
+        return json.dumps({"ok": True, "destroyed": False, "message": "Workspace files were kept."}, ensure_ascii=False)
+    await asyncio.to_thread(shutil.rmtree, workspace, True)
+    return json.dumps({"ok": True, "destroyed": True, "message": "The chat workspace was cleared."}, ensure_ascii=False)
 
 
 @mcp.tool()
 async def docker_run_test(
-    command: str,
-    filename: str = "",
-    files: Any = None,
-    image: str = "",
-    timeout_sec: int = 30,
+    command: str, session_id: str = "", filename: str = "", files: Any = None,
+    image: str = "", timeout_sec: int = 30, network_access: bool = True,
+    host_write_paths: Any = None,
+    turn_id: str = "",
 ) -> str:
-    """Run a command in the session Docker workspace (kept alive for follow-ups until destroyed)."""
-    return await docker_session_exec(
-        command=command,
-        session_id=os.environ.get("HINA_SESSION_ID", ""),
-        filename=filename,
-        files=files,
-        image=image,
-        timeout_sec=timeout_sec,
-    )
+    """Compatibility alias for running a command in Hina's persistent bubblewrap workspace."""
+    return await _run_workspace_command(command, session_id or os.environ.get("HINA_SESSION_ID", ""),
+                                        filename, files, timeout_sec, network_access, host_write_paths, turn_id)
 
 
 if __name__ == "__main__":

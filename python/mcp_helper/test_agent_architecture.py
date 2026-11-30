@@ -1,19 +1,41 @@
 import asyncio
+from contextvars import ContextVar
 import json
+import re
+import shlex
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import core.model_host as model_host
+import core.agent_entry as agent_entry
+import docker_mcp
 import tools.file_tools as file_tools
-from core.agent_loop import resolve_step_inputs, validate_agent_plan
+from core.agent_loop import PLAN_SCHEMA, resolve_step_inputs, validate_agent_plan
 from core.context_engine import resolve_contextual_followup
-from core.evidence import _deterministic_research_answer
+from core.evidence import _deterministic_research_answer, _evaluate_observations
 from core.history import search_history, store_turn
 from core.mcp_manager import build_capability_manifest, get_capabilities_summary
+from core.planning import (
+    _fallback_plan,
+    _likely_mcp_servers,
+    is_project_build_request,
+    needs_workspace_reference_for_artifact,
+    workspace_reference_read_command,
+)
 from core.skill_loader import load_skill, render_skill_playbooks
+from core.task_verification import (
+    classify_tool_failure,
+    deterministic_workspace_recovery_command,
+    disclose_incomplete_review,
+    is_tool_name_command,
+    requirements_for_scope,
+    validate_completion_review,
+)
+from core.llm_client import Format, ModelSpec, Mode, ModelRegistry, Tier
 from core.web_evidence import build_search_payload
 from search_mcp import _search_time_range
 from core.tool_protocol import (
@@ -22,15 +44,149 @@ from core.tool_protocol import (
     _extract_tool_call,
     _normalize_images,
 )
+from subhelper import search_providers
+from subhelper.scraper import SourceItem
 
 
 class AgentArchitectureTests(unittest.TestCase):
+    def test_provider_outcome_formatter_is_bound_to_caller(self):
+        spec = ModelSpec("test-model", "groq", Tier.LOW)
+        outcome = model_host.ai_caller._format_outcome(
+            spec,
+            "planner response",
+            {"choices": [{"finish_reason": "stop"}]},
+            Format.TEXT,
+        )
+
+        self.assertEqual(outcome["status"], "ok")
+        self.assertEqual(outcome["text"], "planner response")
+
+    def test_google_ai_mode_source_resolution_uses_shared_http_session(self):
+        session = SimpleNamespace(get=Mock(return_value=SimpleNamespace(url="https://example.com/article")))
+        source = SourceItem(
+            title="Article",
+            url="https://www.google.com/goto?url=https%3A%2F%2Fexample.com%2Farticle",
+        )
+
+        with patch.object(search_providers, "SESSION", session):
+            resolved = search_providers.GoogleAIModeScraper.resolve_goto_urls([source])
+
+        session.get.assert_called_once()
+        self.assertEqual(resolved[0].url, "https://example.com/article")
+
+    def test_prior_file_followup_has_path_binding_before_matching_files(self):
+        async def immediate_to_thread(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        with patch.object(model_host, "recent_turns", return_value=[]), \
+             patch.object(model_host, "resolve_contextual_followup", return_value={
+                 "matched": True,
+                 "request": "Review the earlier workspace file",
+                 "context": {"source": "recent_turn", "referenced_files": ["design.json"]},
+             }), \
+             patch.object(model_host, "_load_turn_state", return_value={}), \
+             patch.object(model_host, "_workspace_files_from_state", return_value=["design.json"]), \
+             patch.object(model_host, "is_retry_followup", return_value=False), \
+             patch.object(model_host, "_is_file_tool_request", return_value=False), \
+             patch.object(model_host, "_is_workspace_task_request", return_value=False), \
+             patch.object(model_host, "is_workspace_followup", return_value=False), \
+             patch.object(model_host, "format_context", return_value=""), \
+             patch.object(model_host, "asyncio", SimpleNamespace(to_thread=immediate_to_thread)), \
+             patch.object(agent_entry, "_run_agent_turn", new=AsyncMock()) as run_agent:
+            awaitable = model_host.run_agent_turn("Please inspect design.json", session_id="path-regression")
+            asyncio.run(awaitable)
+
+        run_agent.assert_awaited_once()
+
+    def test_direct_web_and_image_searches_reach_response_synthesis(self):
+        async def run_case(server_name, tool_name):
+            class FakeSession:
+                async def call_tool(self, name, arguments):
+                    self.called = (name, arguments)
+                    return SimpleNamespace(content=[], isError=False)
+
+            session = FakeSession()
+            server_stack = model_host.AsyncExitStack()
+            listed = SimpleNamespace(tools=[SimpleNamespace(name=tool_name)])
+
+            async def connect(*_args):
+                return None, server_stack, session, listed
+
+            compact = lambda *_args, **_kwargs: {"ok": True, "summary": "Search results were returned."}
+            synthesize = AsyncMock()
+            with patch.object(model_host, "_connect_mcp_server", new=connect), \
+                 patch.object(model_host, "_extract_mcp_text", return_value="provider output"), \
+                 patch.object(model_host, "_compact_tool_observation", side_effect=compact), \
+                 patch.object(model_host, "_synthesize_and_emit", new=synthesize), \
+                 patch.object(model_host, "load_mcp_servers", return_value={server_name: {}}), \
+                 patch.object(model_host, "resolve_direct_mcp_call", return_value=(tool_name, {"query": "test query"})), \
+                 patch.object(model_host.bridge, "emit", new=AsyncMock()), \
+                 patch.object(model_host.bridge, "send", new=AsyncMock()):
+                await model_host._run_direct_mcp_turn(
+                    server_name,
+                    "test query",
+                    {server_name: {"enabled": True, "ui": {"directMode": model_host.DIRECT_MCP_MODES[server_name]}}},
+                )
+            synthesize.assert_awaited_once()
+
+        asyncio.run(run_case("web-research", "web_search"))
+        asyncio.run(run_case("image-search", "search_images"))
+
+    def test_tracked_research_tool_uses_injected_mcp_caller(self):
+        async def run_case():
+            call_tool = AsyncMock(return_value=(True, "search output"))
+            with patch.object(model_host, "_call_mcp_tool_direct", new=call_tool), \
+                 patch.object(model_host, "_compact_tool_observation", return_value={
+                     "ok": True,
+                     "summary": "Search completed.",
+                 }), \
+                 patch.object(model_host.bridge, "emit", new=AsyncMock()):
+                result = await model_host._run_tracked_direct_tool(
+                    "web-research", "web_search", {"query": "test query"}
+                )
+            return result, call_tool
+
+        result, call_tool = asyncio.run(run_case())
+        self.assertEqual(result, (True, "search output"))
+        call_tool.assert_awaited_once_with("web-research", "web_search", {"query": "test query"})
+
+    def test_planner_can_pause_for_one_material_clarification(self):
+        normalized, issues = validate_agent_plan(
+            {
+                "task_summary": "Clarify the target file",
+                "clarification_question": "Which configuration file should I update?",
+                "scope": {},
+                "inferred_context": {},
+                "steps": [],
+            },
+            [],
+            user_request="Update the app config",
+        )
+        self.assertFalse(issues)
+        self.assertEqual(normalized["clarification_question"], "Which configuration file should I update?")
+        self.assertIn("clarification_question", PLAN_SCHEMA["properties"])
+
+    def test_workspace_backed_artifact_requires_real_file_evidence(self):
+        request = "Make a form using the existing MCP server JSON and update its fields."
+        self.assertTrue(needs_workspace_reference_for_artifact(request))
+        command = shlex.split(workspace_reference_read_command(request))
+        self.assertEqual(command[:2], ["python3", "-c"])
+        compile(command[2], "workspace-config-inspection", "exec")
+        self.assertIn("read_text", command[2])
+        self.assertIn("mcp", command[2])
+
+    def test_web_search_uses_full_research_mode_unless_user_asks_for_quick_search(self):
+        full = _fallback_plan("search latest solar panel rules", {"web_search"})
+        quick = _fallback_plan("quick web search for latest solar panel rules", {"web_search"})
+        self.assertFalse(full[0]["arguments"]["fast"])
+        self.assertTrue(quick[0]["arguments"]["fast"])
+
     def test_tool_protocol_keeps_image_results_structured_and_bounded(self):
         images = _normalize_images([
             {"url": f"https://images.example/{index}.jpg", "alt": f"Result {index}"}
             for index in range(24)
         ])
-        self.assertEqual(len(images), 20)
+        self.assertEqual(len(images), 24)
         self.assertEqual(images[0]["alt"], "Result 0")
 
         observation = _compact_tool_observation(
@@ -38,8 +194,8 @@ class AgentArchitectureTests(unittest.TestCase):
             json.dumps({"images": images, "count": len(images)}),
             "Find pictures",
         )
-        self.assertEqual(len(observation["images"]), 20)
-        self.assertIn("20 image results", observation["summary"])
+        self.assertEqual(len(observation["images"]), 24)
+        self.assertIn("24 image results", observation["summary"])
 
     def test_tool_protocol_parses_calls_but_never_leaks_control_markup(self):
         self.assertEqual(
@@ -159,6 +315,199 @@ class AgentArchitectureTests(unittest.TestCase):
         resolved_arguments = resolve_step_inputs(dataflow["steps"][1]["arguments"], {"lookup_step": {"summary": "Verified notes"}})
         self.assertEqual(resolved_arguments["content"], "Verified notes")
 
+    def test_plan_always_has_acceptance_criteria(self):
+        plan, _ = validate_agent_plan(
+            {"task_summary": "Inspect the uploaded project", "scope": {"acceptance_criteria": []}, "steps": []},
+            [],
+            user_request="Inspect the uploaded project and explain the entry point",
+        )
+        self.assertTrue(plan["scope"]["acceptance_criteria"])
+        self.assertIn("Inspect the uploaded project", plan["scope"]["acceptance_criteria"][0])
+
+    def test_tool_failure_classification_uses_the_observed_error(self):
+        self.assertEqual(
+            classify_tool_failure({
+                "ok": False,
+                "output": {"exit_code": 127, "stderr": "rg: command not found"},
+            }),
+            "missing_utility",
+        )
+        self.assertEqual(
+            classify_tool_failure({"ok": False, "error": "Permission denied"}),
+            "permission_denied",
+        )
+        self.assertEqual(
+            classify_tool_failure({"ok": False, "output": {"stderr": "cat: src/state/reducer.ts: No such file or directory"}}),
+            "missing_path",
+        )
+        self.assertTrue(is_tool_name_command("docker_session_exec", {"docker_session_exec", "docker_stage_files"}))
+        self.assertTrue(is_tool_name_command('"docker_session_exec" -x', {"docker_session_exec"}))
+        self.assertTrue(is_tool_name_command("docker_session_exec; ls", {"docker_session_exec"}))
+        self.assertFalse(is_tool_name_command("find . -maxdepth 3 -type f", {"docker_session_exec"}))
+        self.assertEqual(
+            classify_tool_failure({
+                "ok": False,
+                "tool": "docker_session_exec",
+                "output": {"command": "docker_session_exec", "exit_code": 127, "stderr": "not found"},
+            }),
+            "tool_name_as_command",
+        )
+        self.assertEqual(
+            deterministic_workspace_recovery_command("tool_name_as_command"),
+            "find . -maxdepth 4 -type f -print",
+        )
+        self.assertIn("find . -maxdepth 6", deterministic_workspace_recovery_command("missing_path"))
+        self.assertIn("find . -maxdepth 6", deterministic_workspace_recovery_command("missing_utility"))
+        self.assertIsNone(deterministic_workspace_recovery_command("permission_denied"))
+
+    def test_workspace_paths_allow_nested_files_and_reject_traversal(self):
+        self.assertEqual(docker_mcp._safe_workspace_relative_path("/workspace/chat-kit-extracted/chat-kit/README.md"), "chat-kit-extracted/chat-kit/README.md")
+        self.assertIsNone(docker_mcp._safe_workspace_relative_path("/workspace/../../etc/passwd"))
+
+    def test_nvidia_fallbacks_only_use_current_general_chat_models(self):
+        models = {
+            model.id for model in ModelRegistry.candidates(Mode.AGENT)
+            if model.provider == "nvidia"
+        }
+        self.assertEqual(models, {
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "nvidia/nemotron-3.5-bolt-e4b",
+        })
+
+    def test_software_build_routes_to_workspace_without_unrequested_web_research(self):
+        request = "make a ecommerce site iCart"
+        self.assertTrue(is_project_build_request(request))
+        self.assertTrue(model_host._is_workspace_task_request(request))
+        selected = _likely_mcp_servers(request, ["file-tools", "docker-sandbox", "web-research"])
+        self.assertIn("file-tools", selected)
+        self.assertIn("docker-sandbox", selected)
+        self.assertNotIn("web-research", selected)
+        fallback = _fallback_plan(request, {"create_html_artifact", "web_search"})
+        self.assertEqual([step["tool"] for step in fallback], ["create_html_artifact"])
+        self.assertEqual(
+            model_host._workspace_files_from_state({"workspace_files": ["ecommerce-site-icart/index.html"]}),
+            ["ecommerce-site-icart/index.html"],
+        )
+
+    def test_explicit_project_research_remains_a_research_request(self):
+        request = "research online, then build an ecommerce website"
+        self.assertFalse(is_project_build_request(request))
+        selected = _likely_mcp_servers(request, ["file-tools", "docker-sandbox", "web-research"])
+        self.assertIn("web-research", selected)
+
+    def test_project_files_keep_relative_paths_in_outputs_and_zip(self):
+        with tempfile.TemporaryDirectory(prefix="hina-project-paths-") as temp_dir:
+            output_dir = Path(temp_dir)
+            with patch.object(file_tools, "OUTPUT_DIR", output_dir):
+                metadata = json.loads(file_tools.create_file(
+                    "icart/src/README.md",
+                    "# iCart source file\n",
+                ))
+                archive = json.loads(file_tools.create_zip(
+                    "icart.zip",
+                    ["icart/src/README.md"],
+                ))
+                self.assertEqual(metadata["relative_path"], "icart/src/README.md")
+                self.assertEqual(metadata["download_url"], "")
+                self.assertEqual(archive["filename"], "icart.zip")
+                with zipfile.ZipFile(output_dir / "icart.zip") as packaged:
+                    self.assertEqual(packaged.namelist(), ["icart/src/README.md"])
+                    self.assertIsNone(packaged.testzip())
+
+    def test_recovered_tool_name_misroute_is_not_reported_as_current_failure(self):
+        evaluation = _evaluate_observations(
+            "Inspect the uploaded project and explain its structure.",
+            [
+                {
+                    "tool": "docker_session_exec",
+                    "ok": False,
+                    "summary": "docker_session_exec: not found",
+                    "output": {"command": "docker_session_exec", "exit_code": 127},
+                },
+                {
+                    "tool": "docker_session_exec",
+                    "ok": True,
+                    "output": {
+                        "command": "find . -maxdepth 4 -type f -print",
+                        "exit_code": 0,
+                        "stdout": "./project/README.md",
+                    },
+                },
+            ],
+        )
+        self.assertNotIn("Some actions failed", evaluation)
+
+    def test_completion_review_requires_each_criterion_and_successful_evidence(self):
+        requirements = requirements_for_scope({
+            "acceptance_criteria": ["Inspect implementation", "Trace data flow"],
+        }, "Understand this project")
+        review = validate_completion_review(
+            requirements,
+            {
+                "passed": True,
+                "criteria_results": [
+                    {"id": "R1", "status": "complete", "evidence_indices": [0], "reason": "Source was inspected."},
+                    {"id": "R2", "status": "complete", "evidence_indices": [1], "reason": "Call path was traced."},
+                ],
+            },
+            [{"ok": True}, {"ok": True}],
+            "The entry point imports and calls the request handler.",
+        )
+        self.assertTrue(review["passed"])
+        missing = validate_completion_review(
+            requirements,
+            {
+                "passed": True,
+                "criteria_results": [
+                    {"id": "R1", "status": "complete", "evidence_indices": [0], "reason": "Source was inspected."},
+                ],
+            },
+            [{"ok": True}],
+            "The entry point is understood.",
+        )
+        self.assertFalse(missing["passed"])
+        self.assertEqual(missing["criteria_results"][1]["status"], "unknown")
+
+    def test_completion_review_rejects_unsupported_citations_and_discloses_gaps(self):
+        requirements = requirements_for_scope({"acceptance_criteria": ["Use supported sources"]}, "Explain the finding")
+        checked = validate_completion_review(
+            requirements,
+            {
+                "passed": True,
+                "criteria_results": [
+                    {"id": "R1", "status": "complete", "evidence_indices": [0], "reason": "Source inspected."},
+                ],
+            },
+            [{"ok": True, "links": [{"url": "https://docs.example/official"}]}],
+            "The behavior is documented [here](https://unrelated.example/page).",
+        )
+        self.assertFalse(checked["passed"])
+        disclosed = disclose_incomplete_review("The behavior is documented.", checked)
+        self.assertIn("I couldn't confirm", disclosed)
+        self.assertNotIn("Status:", disclosed)
+        criteria_disclosure = disclose_incomplete_review(
+            "I only listed files.",
+            {
+                "passed": False,
+                "status": "partial",
+                "criteria_results": [{
+                    "id": "R1", "status": "unknown",
+                    "requirement": "Project architecture overview is provided.",
+                }],
+                "issues": [],
+            },
+        )
+        self.assertIn("project architecture overview", criteria_disclosure.casefold())
+        self.assertNotIn("Unverified:", criteria_disclosure)
+        blocked = disclose_incomplete_review(
+            "No result.",
+            {"passed": False, "status": "blocked", "criteria_results": [], "issues": ["The required service was unavailable."]},
+        )
+        self.assertIn("I couldn't complete this because", blocked)
+        self.assertNotIn("Status:", blocked)
+
 
 class WebFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_web_findings_return_even_when_no_synthesis_model_is_available(self):
@@ -237,6 +586,28 @@ class PdfFlowTests(unittest.IsolatedAsyncioTestCase):
                         }],
                     }
                     return SimpleNamespace(ok=True, data=data, text=json.dumps(data), error=None)
+                if "You are Hina's execution verifier" in prompt:
+                    payload = json.loads(query)
+                    requirement_id = payload["requirements"][0]["id"]
+                    proof_index = next(
+                        row["index"] for row in reversed(payload["observations"])
+                        if row["observation"].get("tool") == "create_pdf"
+                        and row["observation"].get("ok")
+                        and row["observation"].get("verification")
+                    )
+                    data = {
+                        "passed": True,
+                        "reason": "The generated PDF was read back and contains the requested study notes.",
+                        "criteria_results": [{
+                            "id": requirement_id,
+                            "status": "complete",
+                            "evidence_indices": [proof_index],
+                        "reason": "The verified PDF record includes the successful read-back check.",
+                        }],
+                        "followup_tool": None,
+                        "followup_args": {},
+                    }
+                    return SimpleNamespace(ok=True, data=data, text=json.dumps(data), error=None)
                 if "Check whether the extracted document text" in prompt:
                     data = {"passed": True, "reason": "The notes cover the requested topic.", "repair_note": ""}
                     return SimpleNamespace(ok=True, data=data, text=json.dumps(data), error=None)
@@ -301,6 +672,46 @@ class PdfFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("inspect_file", tool_names)
             self.assertIn("read_pdf", tool_names)
             self.assertTrue(any(field.get("done") is True for field in emitted))
+            self.assertNotIn("Status: partially complete", emitted[-1]["text"])
+
+
+class AgentEntryDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_turn_entry_passes_runtime_dependencies_to_dispatcher(self):
+        async def inline_to_thread(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        context_names = (
+            "_TURN_ATTACHMENTS", "_TURN_CONTEXT_DETAILS", "_TURN_ID", "_TURN_IMAGE_URLS",
+            "_TURN_MEMORY_CONTEXT", "_TURN_RESOLVED_REQUEST", "_TURN_SESSION_FILES",
+            "_TURN_SESSION_ID", "_TURN_SKILL_CONTEXT", "_TURN_THINKING", "_TURN_USER_TEXT",
+        )
+        dependencies = {
+            name: ContextVar(name, default=[] if name in {"_TURN_ATTACHMENTS", "_TURN_IMAGE_URLS", "_TURN_SESSION_FILES"} else {})
+            for name in context_names
+        }
+        dependencies.update({
+            "_attached_image_urls": lambda _files: [],
+            "_is_file_tool_request": lambda _text: False,
+            "_is_workspace_task_request": lambda _text: False,
+            "_load_turn_state": lambda _session_id: {},
+            "_workspace_files_from_state": lambda _state: [],
+            "asyncio": SimpleNamespace(to_thread=inline_to_thread),
+            "bridge": SimpleNamespace(set_turn=lambda _turn_id: None),
+            "format_context": lambda *_args, **_kwargs: "",
+            "Path": Path,
+            "is_retry_followup": lambda _text: False,
+            "is_workspace_followup": lambda _text: False,
+            "re": re,
+            "recent_turns": lambda *_args: [],
+            "resolve_contextual_followup": lambda *_args: {
+                "matched": False, "request": "hello", "context": {},
+            },
+        })
+
+        with patch.object(agent_entry, "_run_agent_turn", new=AsyncMock()) as dispatcher:
+            await agent_entry.run_agent_turn("hello", session_id="test-session", dependencies=dependencies)
+
+        dispatcher.assert_awaited_once_with("hello", dependencies=dependencies)
 
 
 if __name__ == "__main__":

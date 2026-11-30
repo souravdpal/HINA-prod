@@ -1,4 +1,5 @@
 "use client";
+import { createElement } from "react";
 import { getIcon } from "../icons";
 import { useModelConfig } from "../config-context";
 import { pickLinkIcon, prettyUrl } from "../lib/detect";
@@ -14,7 +15,7 @@ export function LinkChip({ href }: { href: string }) {
   const Icon = getIcon(pickLinkIcon(href, config), config.linkDefaultIcon);
   return (
     <a className="chip" href={href} target="_blank" rel="noopener noreferrer">
-      <Icon size={13} aria-hidden />
+      {createElement(Icon, { size: 13, "aria-hidden": true })}
       <span>{prettyUrl(href)}</span>
     </a>
   );

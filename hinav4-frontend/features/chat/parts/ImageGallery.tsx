@@ -24,11 +24,13 @@ function getDomain(url: string) {
 
 export function ImageGallery({ images, live, size, onSizeChange }: Props) {
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [visibleCount, setVisibleCount] = useState(48);
   const [failedImageId, setFailedImageId] = useState<string | null>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const selectedImage = selectedIndex === null ? undefined : images[selectedIndex];
   const lightboxFailed = selectedImage?.id === failedImageId;
   const isOpen = selectedIndex !== null;
+  const visibleImages = images.slice(0, visibleCount);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -79,12 +81,21 @@ export function ImageGallery({ images, live, size, onSizeChange }: Props) {
           </div>
         </header>
         <div className="image-gallery" data-size={size} role="list" aria-label="Images">
-          {images.map((image, index) => (
+          {visibleImages.map((image, index) => (
             <div className="image-tile" key={image.id} role="listitem">
               <ImagePart part={image} onOpen={() => setSelectedIndex(index)} />
             </div>
           ))}
         </div>
+        {visibleCount < images.length && (
+          <button
+            type="button"
+            className="image-gallery-load-more"
+            onClick={() => setVisibleCount((count) => Math.min(images.length, count + 48))}
+          >
+            Load more ({images.length - visibleCount} remaining)
+          </button>
+        )}
       </section>
 
       {selectedImage && (

@@ -1,25 +1,29 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Code2, Compass, FileText, Image as ImageIcon, Sparkles } from "lucide-react";
-import type { Message, MusicPlayback } from "../state";
+import type { Message, MusicPlayback, Phase } from "../state";
 import { type ImageSize } from "../parts/ImageGallery";
 import { MusicPlaybackContext } from "../music-context";
 import { MessageView } from "./MessageView";
 
 export function MessageList({
   messages,
+  phase,
   musicPlayback,
   onSuggestion,
   onCopy,
   onRegenerate,
   onBranch,
+  onQuestionAnswer,
 }: {
   messages: Message[];
+  phase: Phase;
   musicPlayback: MusicPlayback | null;
   onSuggestion: (prompt: string) => void;
   onCopy: (text: string) => void;
   onRegenerate: (index: number, prompt: string, attachments?: string[]) => void;
   onBranch: (index: number) => void;
+  onQuestionAnswer: (questionId: string, answer: string) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -80,6 +84,7 @@ export function MessageList({
             return <MessageView
               key={m.id}
               msg={m}
+              phase={phase}
               index={index}
               imageSize={imageSize}
               onImageSizeChange={setImageSize}
@@ -89,6 +94,7 @@ export function MessageList({
               onCopy={onCopy}
               onRegenerate={onRegenerate}
               onBranch={onBranch}
+              onQuestionAnswer={onQuestionAnswer}
             />;
           })}
         </div>

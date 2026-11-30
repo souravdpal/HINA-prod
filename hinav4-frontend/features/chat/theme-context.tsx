@@ -13,13 +13,16 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(THEME_PREFERENCE_KEY);
-      if (saved === "light" || saved === "dark") setTheme(saved);
-    } catch {
-      // Continue with the default dark theme when browser storage is unavailable.
-    }
-    setHydrated(true);
+    const frame = window.requestAnimationFrame(() => {
+      try {
+        const saved = window.localStorage.getItem(THEME_PREFERENCE_KEY);
+        if (saved === "light" || saved === "dark") setTheme(saved);
+      } catch {
+        // Continue with the default dark theme when browser storage is unavailable.
+      }
+      setHydrated(true);
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   useEffect(() => {

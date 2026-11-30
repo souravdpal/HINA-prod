@@ -3,6 +3,10 @@ import { resolve } from "node:path";
 import { NextResponse } from "next/server";
 
 const outputDirectory = resolve(process.cwd(), "../python/outputs");
+const workspaceDirectory = resolve(
+  process.env.HINA_WORKSPACE_ROOT || resolve(process.cwd(), "../python/data/workspaces"),
+  "default",
+);
 const safeFilename = /^[a-z0-9][a-z0-9._ -]{0,119}$/i;
 const contentTypes: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8",
@@ -22,16 +26,31 @@ export async function GET(
   }
 
   try {
-    const root = await realpath(outputDirectory);
-    const filePath = await realpath(resolve(root, filename));
-    if (!filePath.startsWith(`${root}/`)) {
-      return NextResponse.json({ error: "File not found." }, { status: 404 });
+    const area = new URL(_request.url).searchParams.get("area");
+    // Workspace commands commonly write generated artifacts into /workspace/outputs.
+    // Accept those artifacts from the same download endpoint, including legacy links
+    // that do not include `?area=workspace`.
+    const workspaceOutputs = resolve(workspaceDirectory, "outputs");
+    const roots = area === "workspace"
+      ? [workspaceOutputs, workspaceDirectory, outputDirectory]
+      : [outputDirectory, workspaceOutputs, workspaceDirectory];
+    let content: Buffer | undefined;
+    for (const directory of roots) {
+      try {
+        const root = await realpath(directory);
+        const filePath = await realpath(resolve(root, filename));
+        if (!filePath.startsWith(`${root}/`)) continue;
+        content = await readFile(filePath);
+        break;
+      } catch {
+        continue;
+      }
     }
-    const content = await readFile(filePath);
+    if (!content) return NextResponse.json({ error: "File not found." }, { status: 404 });
     const extension = filename.slice(filename.lastIndexOf(".")).toLowerCase();
     const contentType = contentTypes[extension] ?? "application/octet-stream";
     const inlineImage = new URL(_request.url).searchParams.get("inline") === "1" && contentType.startsWith("image/");
-    return new Response(content, {
+    return new Response(new Uint8Array(content), {
       headers: {
         "Content-Type": contentType,
         "Content-Disposition": `${inlineImage ? "inline" : "attachment"}; filename="${filename}"`,

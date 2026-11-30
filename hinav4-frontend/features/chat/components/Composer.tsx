@@ -43,7 +43,6 @@ export function Composer({ phase, connection, agentCount, servers, catalogLoadin
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const attachmentsRef = useRef(attachments);
   const uploadingFilesRef = useRef(new Set<string>());
-  attachmentsRef.current = attachments;
   const ta = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const locked = phase !== "idle";
@@ -55,6 +54,10 @@ export function Composer({ phase, connection, agentCount, servers, catalogLoadin
     : [];
   const selectableServers = matchingServers.filter((server) => server.enabled && server.direct);
   const selectedServerIndex = Math.min(activeServerIndex, Math.max(0, selectableServers.length - 1));
+
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
 
   useEffect(() => () => {
     for (const attachment of attachmentsRef.current) if (attachment.previewUrl) URL.revokeObjectURL(attachment.previewUrl);

@@ -111,12 +111,13 @@
       "enabled": true,
       "ui": {
         "label": "Image Search",
-        "description": "Search Bing Images and show a compact image gallery.",
+        "description": "Search Bing Images or scrape image URLs from a specific public webpage.",
         "tools": [
-          "search_images"
+          "search_images",
+          "scrape_images_from_url"
         ],
         "directMode": "images",
-        "hint": "@image-search followed by an image query"
+        "hint": "@image-search followed by an image query or webpage URL; include a count such as '20 images'"
       },
       "skillPath": "skills/image-search.md",
       "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
@@ -173,19 +174,18 @@
     "docker-sandbox": {
       "enabled": true,
       "ui": {
-        "label": "Docker Sandbox",
-        "description": "Persistent per-session Docker workspace to stage files, run ls/grep/sed/code, export outputs, and destroy when done.",
+        "label": "Host Workspace",
+        "description": "Persistent bubblewrap workspace shared across Hina chats. Internet access is enabled by default; host files stay read-only unless approved, and destructive commands require approval.",
         "tools": [
           "docker_session_exec",
-          "docker_switch_distro",
           "docker_stage_files",
           "docker_export_file",
           "docker_destroy_session",
           "docker_run_test"
         ],
-        "hint": "Ask Hina to test or run code inside a Docker container."
+        "hint": "Ask Hina to inspect, edit, or run code in her isolated host workspace."
       },
-      "skillPath": "skills/docker.md",
+      "skillPath": "skills/workspace.md",
       "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
       "args": [
         "/home/sourav/hina_v4/python/mcp_helper/docker_mcp.py"
@@ -230,24 +230,6 @@
       "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
       "args": [
         "/home/sourav/hina_v4/python/mcp_helper/system_mcp.py"
-      ],
-      "env": {}
-    },
-    "pinterest": {
-      "enabled": true,
-      "ui": {
-        "label": "Pinterest",
-        "description": "Search Pinterest for aesthetic images (50+ results).",
-        "tools": [
-          "search_pinterest"
-        ],
-        "directMode": "pinterest",
-        "hint": "@pinterest followed by an image or aesthetic query"
-      },
-      "skillPath": "skills/pinterest.md",
-      "command": "/home/sourav/hina_v4/python/hinav4/bin/python",
-      "args": [
-        "/home/sourav/hina_v4/python/mcp_helper/pinterest_mcp.py"
       ],
       "env": {}
     }

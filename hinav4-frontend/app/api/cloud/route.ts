@@ -4,11 +4,12 @@ import { NextResponse } from "next/server";
 
 const OUTPUT_DIR = resolve(process.cwd(), "../python/outputs");
 const UPLOAD_DIR = resolve(process.cwd(), "../python/uploads");
+const WORKSPACE_DIR = resolve(process.env.HINA_WORKSPACE_ROOT || resolve(process.cwd(), "../python/data/workspaces"), "default");
 const SAFE_NAME = /^[a-z0-9][a-z0-9._ -]{0,119}$/i;
 
 export interface CloudFileItem {
   name: string;
-  area: "outputs" | "uploads";
+  area: "outputs" | "uploads" | "workspace";
   ext: string;
   category: "artifact" | "document" | "code" | "media" | "archive" | "other";
   sizeBytes: number;
@@ -33,7 +34,7 @@ function isPreviewable(ext: string): boolean {
   ].includes(ext);
 }
 
-async function scanDir(dir: string, area: "outputs" | "uploads"): Promise<CloudFileItem[]> {
+async function scanDir(dir: string, area: "outputs" | "uploads" | "workspace"): Promise<CloudFileItem[]> {
   try {
     const entries = await readdir(dir, { withFileTypes: true });
     const items: CloudFileItem[] = [];
@@ -49,7 +50,7 @@ async function scanDir(dir: string, area: "outputs" | "uploads"): Promise<CloudF
         category: classifyExt(ext),
         sizeBytes: info.size,
         modifiedAt: info.mtime.toISOString(),
-        downloadUrl: `/api/outputs/${encodeURIComponent(entry.name)}`,
+        downloadUrl: `/api/outputs/${encodeURIComponent(entry.name)}${area === "workspace" ? "?area=workspace" : ""}`,
         previewable: isPreviewable(ext),
       });
     }
@@ -66,9 +67,9 @@ export async function GET(request: Request) {
     if (!SAFE_NAME.test(previewName)) {
       return NextResponse.json({ error: "Invalid filename." }, { status: 400 });
     }
-    for (const dir of [OUTPUT_DIR, UPLOAD_DIR]) {
+    for (const dir of [OUTPUT_DIR, UPLOAD_DIR, WORKSPACE_DIR]) {
       try {
-        const root = await realpath(dir);
+        const root = await realpath(/* turbopackIgnore: true */ dir);
         const filePath = await realpath(resolve(root, previewName));
         if (!filePath.startsWith(`${root}/`)) continue;
         const text = await readFile(filePath, "utf-8");
@@ -80,11 +81,12 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "File not found." }, { status: 404 });
   }
 
-  const [outputs, uploads] = await Promise.all([
+  const [outputs, uploads, workspace] = await Promise.all([
     scanDir(OUTPUT_DIR, "outputs"),
     scanDir(UPLOAD_DIR, "uploads"),
+    scanDir(WORKSPACE_DIR, "workspace"),
   ]);
-  const files = [...outputs, ...uploads].sort(
+  const files = [...outputs, ...uploads, ...workspace].sort(
     (a, b) => new Date(b.modifiedAt).getTime() - new Date(a.modifiedAt).getTime(),
   );
   return NextResponse.json({ files });
@@ -93,11 +95,12 @@ export async function GET(request: Request) {
 export async function DELETE(request: Request) {
   const { searchParams } = new URL(request.url);
   const name = searchParams.get("name") || "";
-  const area = searchParams.get("area") === "uploads" ? "uploads" : "outputs";
+  const requestedArea = searchParams.get("area");
+  const area = requestedArea === "uploads" || requestedArea === "workspace" ? requestedArea : "outputs";
   if (!SAFE_NAME.test(name)) {
     return NextResponse.json({ error: "Invalid filename." }, { status: 400 });
   }
-  const baseDir = area === "uploads" ? UPLOAD_DIR : OUTPUT_DIR;
+  const baseDir = area === "uploads" ? UPLOAD_DIR : area === "workspace" ? WORKSPACE_DIR : OUTPUT_DIR;
   try {
     const root = await realpath(baseDir);
     const filePath = await realpath(resolve(root, name));

@@ -31,6 +31,7 @@ export function createChatSocket(
   let ws: WebSocket | null = null;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let stableTimer: ReturnType<typeof setTimeout> | undefined;
   let attempts = 0;
   let retryImmediately = false;
 
@@ -41,8 +42,11 @@ export function createChatSocket(
       const current = new WebSocket(url);
       ws = current;
       current.onopen = () => {
-        attempts = 0;
         clearTimeout(timer);
+        clearTimeout(stableTimer);
+        // Keep exponential backoff through short-lived opens. Reset only after
+        // a stable connection so a flapping gateway cannot reconnect every 2s.
+        stableTimer = setTimeout(() => { attempts = 0; }, 10_000);
         h.onStatus("open");
       };
       current.onmessage = (m) => {
@@ -51,6 +55,7 @@ export function createChatSocket(
       };
       current.onclose = () => {
         if (ws !== current) return;
+        clearTimeout(stableTimer);
         h.onStatus("closed");
         if (!stopped) {
           const base = Math.max(500, getProtocol().reconnectMs);
@@ -98,6 +103,6 @@ export function createChatSocket(
       }
       return true;
     },
-    close: () => { stopped = true; clearTimeout(timer); ws?.close(); },
+    close: () => { stopped = true; clearTimeout(timer); clearTimeout(stableTimer); ws?.close(); },
   };
 }

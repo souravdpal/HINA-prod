@@ -67,9 +67,13 @@ function DockerDetails({ args, output }: { args?: Record<string, unknown>; outpu
   const checks = outputRecord(verification?.checks);
   const stdout = typeof data?.stdout === "string" ? data.stdout : "";
   const stderr = typeof data?.stderr === "string" ? data.stderr : "";
-  const ok = data?.ok === true || verification?.ok === true;
+  const ok = typeof data?.ok === "boolean" ? data.ok : verification?.ok === true;
   const hasCodeOutput = Boolean(stdout.trim() || stderr.trim());
   const command = typeof args?.command === "string" ? args.command : typeof data?.command === "string" ? data.command : "";
+  const commandParts = command.split(/&&|;|\|\|/).map((part) => part.trim()).filter((part) => part && !/^(?:cd|pwd)\b/.test(part));
+  const syntaxOnly = commandParts.length > 0 && commandParts.every((part) =>
+    /^(?:(?:sh|bash)\s+-n\b|python3?\s+-m\s+py_compile\b|node\s+--check\b)/.test(part),
+  );
   const isStage = data && (Array.isArray(data.workspace_paths) || Array.isArray(data.staged_files));
   const isExport = data && typeof data.download_url === "string";
   return (
@@ -84,8 +88,8 @@ function DockerDetails({ args, output }: { args?: Record<string, unknown>; outpu
       {data && <section className="tool-detail-section">
         <span>Result</span>
         <div className="docker-result-badge" data-ok={ok}>
-          <strong>{ok ? "Verified" : "Not verified"}</strong>
-          {typeof data.exit_code === "number" && <small>Exit code {data.exit_code}</small>}
+          <strong>{ok && syntaxOnly ? "Syntax valid" : ok ? "Command succeeded" : "Command failed"}</strong>
+          {typeof data.exit_code === "number" && <small>Exit code {data.exit_code}{syntaxOnly ? " · syntax check only" : ""}</small>}
           {typeof data.error === "string" && <small>{data.error}</small>}
           {typeof data.summary === "string" && <small>{data.summary}</small>}
         </div>

@@ -1,6 +1,7 @@
 import json
 import logging
 import random
+import concurrent.futures
 import time
 import urllib.parse
 from dataclasses import dataclass, asdict
@@ -99,7 +100,7 @@ class BingImageScraper:
     def _human_delay(self, min_sec: float = 0.8, max_sec: float = 2.0) -> None:
         time.sleep(random.uniform(min_sec, max_sec))
 
-    def _scroll_and_load(self, target_count: int, max_scrolls: int = 20) -> None:
+    def _scroll_and_load(self, target_count: int, max_scrolls: int = 60) -> int:
         """Scrolls down the page and clicks 'See more images' if present."""
         last_height = self.driver.execute_script("return document.body.scrollHeight")
         last_count = len(self.driver.find_elements(By.CSS_SELECTOR, "a.iusc"))
@@ -114,14 +115,14 @@ class BingImageScraper:
             # Bing lazy-loads more cards while the viewport moves, even when the
             # document height stays constant for a few scrolls.
             self.driver.execute_script("window.scrollBy(0, Math.max(window.innerHeight * 0.85, 600));")
-            self._human_delay(1.0, 2.2)
+            self._human_delay(0.35, 0.75)
 
             # Click "See more images" button if Bing pauses infinite scroll
             try:
                 load_more_btn = self.driver.find_element(By.CSS_SELECTOR, ".btn_seemore")
                 if load_more_btn.is_displayed():
                     load_more_btn.click()
-                    self._human_delay(1.2, 2.5)
+                    self._human_delay(0.5, 1.0)
             except Exception:
                 pass
 
@@ -136,6 +137,7 @@ class BingImageScraper:
             last_height = new_height
             last_count = new_count
             scrolls += 1
+        return len(self.driver.find_elements(By.CSS_SELECTOR, "a.iusc"))
 
     def search(
         self,
@@ -154,6 +156,8 @@ class BingImageScraper:
         """
         if not self.driver:
             self.start()
+        if int(max_results) < 1:
+            raise ValueError("max_results must be a positive integer")
 
         params = {
             "q": query,
@@ -161,23 +165,20 @@ class BingImageScraper:
             "first": 1,
             "adlt": safe_search.lower(),
         }
-        search_url = f"{self.BASE_URL}?{urllib.parse.urlencode(params)}"
-
         collected: List[ImageResult] = []
         seen_urls: Set[str] = set()
-        # Bing may expose only a small set of full-size URLs in the first result
-        # batch. Request its next result page when scrolling does not fill the
-        # requested gallery, then merge unique URLs up to the caller's limit.
-        page_stride = 35
+        # Bing exposes a finite page of results at a time. Keep requesting pages
+        # until the requested count is met or Bing stops returning new image URLs.
         page_size = 35
-        # The first result page often yields only 6–10 clean image URLs after
-        # duplicates and tracking thumbnails are removed, so fetch up to three
-        # distinct pages for a 20-image request.
-        page_count = 1 if max_results <= 8 else min(3, (max_results + 7) // 8)
-        for page in range(page_count):
+        page = 0
+        result_offset = 1
+        stalled_pages = 0
+        while len(collected) < max_results:
+            count_before_page = len(collected)
             page_params = dict(params)
-            page_params["first"] = 1 + page * page_stride
+            page_params["first"] = result_offset
             current_url = f"{self.BASE_URL}?{urllib.parse.urlencode(page_params)}"
+            cards_on_page = 0
             for attempt in range(1, retries + 2):
                 try:
                     logger.info("Fetching image result page %d for query '%s' (Attempt %d)...", page + 1, query, attempt)
@@ -186,7 +187,7 @@ class BingImageScraper:
                         EC.presence_of_element_located((By.CSS_SELECTOR, "a.iusc"))
                     )
                     remaining = max_results - len(collected)
-                    self._scroll_and_load(target_count=min(remaining, page_size))
+                    cards_on_page = self._scroll_and_load(target_count=min(remaining, page_size), max_scrolls=60)
                     for result in self._extract_results(max_results):
                         if result.image_url not in seen_urls:
                             seen_urls.add(result.image_url)
@@ -209,6 +210,15 @@ class BingImageScraper:
                         raise
                     self.close()
                     self.start()
+            result_offset += max(1, cards_on_page)
+            if len(collected) == count_before_page:
+                stalled_pages += 1
+                if stalled_pages >= 2:
+                    logger.info("Bing returned no new unique images for two pages; stopping at %d results.", len(collected))
+                    break
+            else:
+                stalled_pages = 0
+            page += 1
         return collected
 
     def _extract_results(self, max_results: int) -> List[ImageResult]:

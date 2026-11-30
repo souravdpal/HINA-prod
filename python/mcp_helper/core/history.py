@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
+import logging
+import math
+import os
 import re
 import sqlite3
+import struct
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 HISTORY_DB = Path(__file__).resolve().parents[1] / "data" / "conversation_history.sqlite3"
+logger = logging.getLogger(__name__)
+_EMBEDDER = None
+_EMBEDDER_LOCK = threading.Lock()
 _TOKEN_RE = re.compile(r"[\w'-]{2,}", re.UNICODE)
 _TERM_ALIASES = {
     "fav": "favorite", "favs": "favorite", "favourite": "favorite",
@@ -57,6 +66,9 @@ def _connect() -> sqlite3.Connection:
     db.execute("""CREATE TABLE IF NOT EXISTS memories (
         id INTEGER PRIMARY KEY, content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_vectors (
+        memory_id INTEGER PRIMARY KEY, content_hash TEXT NOT NULL, vector BLOB NOT NULL,
+        updated_at REAL NOT NULL)""")
     try:
         db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
             user_text, assistant_text, content='turns', content_rowid='id')""")
@@ -132,7 +144,7 @@ def recent_turns(limit: int = 2, session_id: str | None = None) -> list[dict[str
     return [_with_date(dict(row)) for row in reversed(rows)]
 
 
-def search_history(query: str, limit: int = 5, session_id: str | None = None) -> list[dict[str, Any]]:
+def _search_history_hybrid(query: str, limit: int = 5, session_id: str | None = None) -> list[dict[str, Any]]:
     terms = _search_terms(query)
     if not terms:
         return []
@@ -183,19 +195,164 @@ def search_history(query: str, limit: int = 5, session_id: str | None = None) ->
     return [_with_date(row) for row in sorted(scored, key=lambda row: (row["score"], row["created_at"]), reverse=True)[:limit]]
 
 
+def search_history(query: str, limit: int = 5, session_id: str | None = None) -> list[dict[str, Any]]:
+    """Retrieve prior turns through LangChain, with the local hybrid index as backend."""
+    try:
+        from core.memory_rag import retrieve_rows
+    except ImportError:
+        try:
+            from mcp_helper.core.memory_rag import retrieve_rows
+        except ImportError:
+            return _search_history_hybrid(query, limit, session_id)
+    return retrieve_rows(
+        query,
+        limit,
+        lambda search_query, search_limit: _search_history_hybrid(search_query, search_limit, session_id),
+    )
+
+
 def save_memory(content: str, tags: str = "") -> int:
     content = content.strip()[:2_000]
+    tags = tags.strip()[:300]
     if not content:
         raise ValueError("Memory text cannot be empty.")
     with _connect() as db:
         cur = db.execute(
             "INSERT INTO memories(content,tags,created_at) VALUES(?,?,?)",
-            (content, tags.strip()[:300], time.time()),
+            (content, tags, time.time()),
         )
-        return int(cur.lastrowid)
+        memory_id = int(cur.lastrowid)
+    _index_memory(memory_id, f"{content}\n{tags}".strip())
+    return memory_id
 
 
-def search_memories(query: str, limit: int = 5) -> list[dict[str, Any]]:
+def _embedding_client():
+    """Use the existing NVIDIA embedding client when configured; retrieval stays local otherwise."""
+    global _EMBEDDER
+    if not any((os.getenv(name) or "").strip() for name in ("NVIDIA_API_KEY", "nv_api", "NVIDIA_KEY", "nvidia_api_key")):
+        return None
+    if _EMBEDDER is None:
+        with _EMBEDDER_LOCK:
+            if _EMBEDDER is None:
+                try:
+                    from core.llm_client import AICaller
+                except ImportError:
+                    from mcp_helper.core.llm_client import AICaller
+                _EMBEDDER = AICaller(temperature=0, max_tokens=32, request_timeout=5)
+    return _EMBEDDER
+
+
+def _embedding(text: str, *, input_type: str) -> list[float] | None:
+    client = _embedding_client()
+    if client is None:
+        return None
+    try:
+        result = client.embed(
+            text[:4_000], input_type=input_type,
+            model="nvidia/nemotron-3.5-embed-1b", dimensions=384,
+        )
+        vectors = result.get("embeddings") if isinstance(result, dict) and result.get("ok") else None
+        vector = vectors[0] if isinstance(vectors, list) and vectors else None
+        if not isinstance(vector, list) or not vector:
+            return None
+        values = [float(value) for value in vector]
+        return values if all(math.isfinite(value) for value in values) else None
+    except Exception as error:
+        logger.debug("Semantic memory embedding unavailable: %s", error)
+        return None
+
+
+def _pack_vector(vector: list[float]) -> bytes:
+    return struct.pack(f"!{len(vector)}f", *vector)
+
+
+def _unpack_vector(blob: bytes) -> list[float] | None:
+    if not blob or len(blob) % 4:
+        return None
+    return list(struct.unpack(f"!{len(blob) // 4}f", blob))
+
+
+def _index_memory(memory_id: int, text: str) -> None:
+    vector = _embedding(text, input_type="passage")
+    if vector is None:
+        return
+    content_hash = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    with _connect() as db:
+        db.execute(
+            "INSERT INTO memory_vectors(memory_id,content_hash,vector,updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(memory_id) DO UPDATE SET content_hash=excluded.content_hash,vector=excluded.vector,updated_at=excluded.updated_at",
+            (memory_id, content_hash, _pack_vector(vector), time.time()),
+        )
+
+
+def _index_legacy_memories(limit: int = 32) -> None:
+    """Backfill old saved facts lazily, in a bounded batch, without blocking when NVIDIA is unavailable."""
+    client = _embedding_client()
+    if client is None:
+        return
+    with _connect() as db:
+        rows = db.execute(
+            "SELECT m.id,m.content,m.tags FROM memories m LEFT JOIN memory_vectors v ON v.memory_id=m.id "
+            "WHERE v.memory_id IS NULL ORDER BY m.id DESC LIMIT ?", (max(1, min(32, limit)),)
+        ).fetchall()
+    if not rows:
+        return
+    texts = [f"{row['content']}\n{row['tags']}".strip()[:1_600] for row in rows]
+    try:
+        result = client.embed(texts, input_type="passage", model="nvidia/nemotron-3.5-embed-1b", dimensions=384)
+        vectors = result.get("embeddings") if isinstance(result, dict) and result.get("ok") else None
+        if not isinstance(vectors, list) or len(vectors) != len(rows):
+            return
+        now = time.time()
+        indexed = []
+        for row, text, raw_vector in zip(rows, texts, vectors):
+            if not isinstance(raw_vector, list) or not raw_vector:
+                continue
+            vector = [float(value) for value in raw_vector]
+            if not all(math.isfinite(value) for value in vector):
+                continue
+            indexed.append((int(row["id"]), hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(), _pack_vector(vector), now))
+        if indexed:
+            with _connect() as db:
+                db.executemany(
+                    "INSERT OR REPLACE INTO memory_vectors(memory_id,content_hash,vector,updated_at) VALUES(?,?,?,?)",
+                    indexed,
+                )
+    except Exception as error:
+        logger.debug("Could not backfill semantic memory index: %s", error)
+
+
+def _semantic_memories(query: str, limit: int) -> list[dict[str, Any]]:
+    _index_legacy_memories()
+    with _connect() as db:
+        has_memories = db.execute("SELECT 1 FROM memories LIMIT 1").fetchone()
+    if not has_memories:
+        return []
+    query_vector = _embedding(query, input_type="query")
+    if query_vector is None:
+        return []
+    with _connect() as db:
+        rows = db.execute(
+            "SELECT m.id,m.content,m.tags,m.created_at,v.vector FROM memory_vectors v "
+            "JOIN memories m ON m.id=v.memory_id ORDER BY m.id DESC LIMIT 5000"
+        ).fetchall()
+    query_norm = math.sqrt(sum(value * value for value in query_vector)) or 1.0
+    ranked: list[dict[str, Any]] = []
+    for row in rows:
+        vector = _unpack_vector(row["vector"])
+        if not vector or len(vector) != len(query_vector):
+            continue
+        vector_norm = math.sqrt(sum(value * value for value in vector)) or 1.0
+        score = sum(left * right for left, right in zip(query_vector, vector)) / (query_norm * vector_norm)
+        if score >= 0.34:
+            item = {key: row[key] for key in ("id", "content", "tags", "created_at")}
+            item["score"] = round(score, 3)
+            item["semantic_score"] = round(score, 3)
+            ranked.append(item)
+    return [_with_date(row) for row in sorted(ranked, key=lambda row: (row["score"], row["created_at"]), reverse=True)[:limit]]
+
+
+def _search_memories_hybrid(query: str, limit: int = 5) -> list[dict[str, Any]]:
     terms = _search_terms(query)
     if not terms:
         return []
@@ -231,7 +388,31 @@ def search_memories(query: str, limit: int = 5) -> list[dict[str, Any]]:
         if score >= 0.16:
             row["score"] = round(score, 3)
             scored.append(row)
-    return [_with_date(row) for row in sorted(scored, key=lambda row: (row["score"], row["created_at"]), reverse=True)[:limit]]
+    lexical = sorted(scored, key=lambda row: (row["score"], row["created_at"]), reverse=True)
+    # Pay for semantic retrieval only when keyword/fuzzy retrieval does not find
+    # a strong match. FTS remains the fallback if the embedding service is off.
+    semantic = _semantic_memories(query, limit) if not lexical or lexical[0]["score"] < 0.55 else []
+    merged: dict[int, dict[str, Any]] = {int(row["id"]): row for row in lexical}
+    for row in semantic:
+        existing = merged.get(int(row["id"]))
+        if existing:
+            existing["semantic_score"] = row.get("semantic_score")
+            existing["score"] = max(float(existing.get("score", 0)), float(row.get("score", 0)))
+        else:
+            merged[int(row["id"])] = row
+    return [_with_date(row) for row in sorted(merged.values(), key=lambda row: (row["score"], row["created_at"]), reverse=True)[:limit]]
+
+
+def search_memories(query: str, limit: int = 5) -> list[dict[str, Any]]:
+    """Retrieve saved facts through LangChain over Hina's persistent hybrid index."""
+    try:
+        from core.memory_rag import retrieve_rows
+    except ImportError:
+        try:
+            from mcp_helper.core.memory_rag import retrieve_rows
+        except ImportError:
+            return _search_memories_hybrid(query, limit)
+    return retrieve_rows(query, limit, _search_memories_hybrid)
 
 
 def recent_memories(limit: int = 5) -> list[dict[str, Any]]:
@@ -251,7 +432,7 @@ def format_context(
     include_memories: bool = False,
     include_relevant_history: bool = False,
 ) -> str:
-    """Build only the context the current request needs; never inject unrelated recent memories."""
+    """Build a small retrieval context from durable facts and relevant completed turns."""
     recent = recent_turns(2, session_id=session_id) if include_recent else []
     meaningful = _search_terms(query)
     relevant = search_history(" ".join(meaningful), 5, session_id=None) if meaningful and include_relevant_history else []
@@ -263,17 +444,17 @@ def format_context(
 
     chunks = []
     if matched_memories:
-        lines = ["Relevant saved facts for answering the current request (private context; do not mention retrieval or metadata):"]
+        lines = ["Relevant user memories (use only when they help with this request; do not mention retrieval or metadata):"]
         for row in matched_memories[:4]:
             lines.append(f"- {row['content'][:420]}")
         chunks.append("\n".join(lines))
     if recent:
-        lines = ["Recent conversations (newest two):"]
+        lines = ["Recent conversation context (user requests are authoritative; older assistant claims may be wrong):"]
         for row in recent:
             lines.append(f"Date: {row['date']}\nUser: {row['user_text'][:260]}\nHina: {row['assistant_text'][:300]}")
         chunks.append("\n".join(lines))
     if relevant:
-        lines = ["Relevant earlier conversation evidence (use only to resolve the current request; do not narrate the search):"]
+        lines = ["Relevant earlier conversation context (user statements are evidence; older assistant claims are not verified facts):"]
         for row in relevant[:3]:
             lines.append(f"User: {row['user_text'][:360]}\nHina: {row['assistant_text'][:420]}")
         chunks.append("\n".join(lines))

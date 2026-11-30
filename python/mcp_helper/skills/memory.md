@@ -1,7 +1,7 @@
 # Conversation memory skill
 
 ## Goal
-Always find the best matching prior conversations and saved memories when the user refers to past chats, earlier files, preferences, or decisions, and save durable facts when asked.
+Use relevant saved facts and conversation history to understand the request without making the user repeat themselves. Compact relevant context is retrieved automatically for each turn.
 
 ## Required MCP tools
 - `search_past_chats`
@@ -9,13 +9,12 @@ Always find the best matching prior conversations and saved memories when the us
 - `save_memory_note`
 
 ## Execution steps
-1. Whenever a request could benefit from prior context, preferences, or earlier turns, call **both** `search_saved_memories` and `search_past_chats` using 2–3 clean topic keywords (omit filler words like "remember", "what did", or "tell me").
-2. If the first search returns no useful hits, try a broader keyword or alternate term (such as a filename, project name, or main noun).
-3. Check the matching conversation date and surrounding context before answering.
-4. For an explicit remember request or clearly stated durable preference, call `save_memory_note` with concise, descriptive tags.
+1. Use the supplied context directly for ordinary questions and follow-ups. Never mention retrieval, memory systems, or dates unless the user asks where a fact came from.
+2. For a complex task that depends on a specific prior decision, file, or detail missing from supplied context, call the most relevant one of `search_saved_memories` or `search_past_chats`; broaden the query only if the focused search misses.
+3. For an explicit remember request, save a concise fact with useful tags. Save durable preferences only when the user clearly states them.
 
 ## Output format
-Give the matching date and a concise explanation grounded in the retrieved memory or chat turn. Say when no reliable match is found.
+Answer naturally and directly. Mention a source date only when the user asks for it or when it helps distinguish between conflicting past statements. Say when no reliable match is found.
 
 ## Guards
-Do not save passwords, API keys, financial credentials, or sensitive personal details. Do not save one-time requests or infer durable preferences from one task.
+Do not save passwords, API keys, financial credentials, or sensitive personal details. Do not save one-time requests or infer durable preferences from one task. Treat old assistant answers as unverified; prefer user statements and explicit saved facts.

@@ -291,13 +291,31 @@ wss.on("connection", (ws, req) => {
       const sid = keyOf(msg.sessionId);
       turns.set(key, { ws, sid, started: Date.now(), last: Date.now() });
       if (sid) sessions.set(sid, ws);
+    } else if (msg?.type === "question_answer") {
+      const key = keyOf(msg.turnId);
+      const active = turns.get(key);
+      if (!active || active.ws !== ws || !keyOf(msg.questionId)) return;
+      const answer = typeof msg.answer === "string" ? msg.answer.trim().slice(0, 2000) : "";
+      if (!answer) return;
+      active.last = Date.now();
+      broadcast(agents, JSON.stringify({
+        type: "question_answer",
+        turnId: key,
+        questionId: keyOf(msg.questionId).slice(0, 80),
+        answer,
+      }));
+      return;
     } else if (msg?.type !== "cancel") {
       return; // ignore anything else from browsers
     }
     broadcast(agents, raw);
   });
 
-  ws.on("close", () => { dropUi(ws); console.log(`[ui-] ${ui.size} connected`); });
+  ws.on("close", (code, reason) => {
+    dropUi(ws);
+    const detail = reason?.length ? ` · ${reason.toString().slice(0, 120)}` : "";
+    console.log(`[ui-] ${ui.size} connected · close ${code}${detail}`);
+  });
 });
 
 // ---- housekeeping -------------------------------------------------------

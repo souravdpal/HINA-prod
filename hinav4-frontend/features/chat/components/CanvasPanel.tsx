@@ -9,29 +9,35 @@ import { RichText } from "../rich/RichText";
 export function CanvasPanel({ onClose }: { onClose?: () => void }) {
   const { doc, documents, select, close } = useCanvas();
   const { config } = useModelConfig();
-  const [tab, setTab] = useState<"preview" | "code" | "diff">("preview");
+  type CanvasTab = "preview" | "code" | "diff";
+  const [selectedTab, setSelectedTab] = useState<{ documentId: string; tab: CanvasTab } | null>(null);
+  const tab: CanvasTab = selectedTab && doc && selectedTab.documentId === doc.id
+    ? selectedTab.tab
+    : doc?.kind === "code" ? "code" : "preview";
+  const setTab = (next: CanvasTab) => {
+    if (doc) setSelectedTab({ documentId: doc.id, tab: next });
+  };
   const [copied, setCopied] = useState(false);
   const [refreshCount, setRefreshCount] = useState(0);
   const [viewport, setViewport] = useState<"wide" | "tablet" | "mobile">("wide");
-  const [previewError, setPreviewError] = useState("");
-  const [previewReady, setPreviewReady] = useState(false);
+  const [previewState, setPreviewState] = useState<{ key: string; error: string; ready: boolean }>({
+    key: "", error: "", ready: false,
+  });
   const preview = useRef<HTMLIFrameElement>(null);
-  useEffect(() => { setTab(doc?.kind === "code" ? "code" : "preview"); }, [doc?.id, doc?.kind]);
-  useEffect(() => {
-    setPreviewError("");
-    setPreviewReady(false);
-  }, [doc?.id, doc?.content, refreshCount]);
+  const previewKey = `${doc?.id ?? ""}:${doc?.content ?? ""}:${refreshCount}`;
+  const previewError = previewState.key === previewKey ? previewState.error : "";
+  const previewReady = previewState.key === previewKey && previewState.ready;
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.source !== preview.current?.contentWindow) return;
       if (event.data?.source !== "hina-live-preview" || event.data?.id !== doc?.id) return;
-      setPreviewError(String(event.data.message ?? "Preview error").slice(0, 240));
+      setPreviewState({ key: previewKey, error: String(event.data.message ?? "Preview error").slice(0, 240), ready: true });
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [doc?.id]);
+  }, [doc, previewKey]);
 
-  const changes = useMemo(() => doc?.previousContent === undefined ? [] : diffLines(doc.previousContent, doc.content), [doc?.previousContent, doc?.content]);
+  const changes = useMemo(() => doc?.previousContent === undefined ? [] : diffLines(doc.previousContent, doc.content), [doc]);
 
   if (!doc || !config.features.canvas) return null;
   const copy = async () => { try { await navigator.clipboard.writeText(doc.content); setCopied(true); setTimeout(() => setCopied(false), 1400); } catch { /* ignore */ } };
@@ -81,7 +87,7 @@ export function CanvasPanel({ onClose }: { onClose?: () => void }) {
             title={doc.title}
             sandbox="allow-scripts"
             srcDoc={withPreviewReporter(doc.content, doc.id)}
-            onLoad={() => setPreviewReady(true)}
+            onLoad={() => setPreviewState({ key: previewKey, error: "", ready: true })}
           />
           {previewError && <div className="canvas-preview-error" role="status"><strong>Preview error</strong><span>{previewError}</span></div>}
         </div>}

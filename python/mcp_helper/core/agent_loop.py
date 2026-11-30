@@ -10,6 +10,8 @@ PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "task_summary": {"type": "string", "maxLength": 240},
+        "clarification_question": {"type": "string", "maxLength": 600},
+        "clarification_options": {"type": "array", "items": {"type": "string", "maxLength": 140}, "maxItems": 6},
         "scope": {
             "type": "object",
             "properties": {
@@ -48,7 +50,7 @@ PLAN_SCHEMA: dict[str, Any] = {
             },
         },
     },
-    "required": ["task_summary", "scope", "inferred_context", "steps"],
+    "required": ["task_summary", "clarification_question", "scope", "inferred_context", "steps"],
 }
 
 
@@ -120,9 +122,17 @@ def validate_agent_plan(
         "constraints": clean_scope_list("constraints", []),
         "acceptance_criteria": clean_scope_list("acceptance_criteria", []),
     }
+    if not scope["acceptance_criteria"]:
+        # Keep a completion checklist even when an older or weaker planner omits it.
+        scope["acceptance_criteria"] = list(scope["in_scope"] or [scope["objective"][:180]])
     fallback_context = context if isinstance(context, dict) else {}
     normalized = {
         "task_summary": str(source.get("task_summary") or user_request)[:240],
+        "clarification_question": str(source.get("clarification_question") or "").strip()[:600],
+        "clarification_options": [
+            str(value).strip()[:140] for value in source.get("clarification_options", [])[:6]
+            if isinstance(value, str) and value.strip()
+        ] if isinstance(source.get("clarification_options"), list) else [],
         "scope": scope,
         "inferred_context": {
             "topic": str(inferred.get("topic") or fallback_context.get("topic") or "")[:240],

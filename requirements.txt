@@ -5,6 +5,21 @@ beautifulsoup4>=4.13,<5.0
 python-dotenv>=1.0,<2.0
 scrapetube>=2.6,<3.0
 undetected-chromedriver>=3.5.5,<4.0
+langchain-core>=1.0,<2.0
 
 # AI providers, PDF handling, image support, and Selenium
 -r python/mcp_helper/requirements-ai.txt
+
+# Common workspace tools for data analysis, charts, documents, and notebooks.
+numpy>=2.0
+pandas>=2.2
+matplotlib>=3.9
+scipy>=1.13
+scikit-learn>=1.5
+seaborn>=0.13
+openpyxl>=3.1
+xlsxwriter>=3.2
+python-docx>=1.1
+python-pptx>=1.0
+PyYAML>=6.0
+sympy>=1.13

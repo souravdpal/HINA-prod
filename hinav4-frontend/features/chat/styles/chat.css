@@ -217,6 +217,7 @@
 .col { width: 100%; max-width: 960px; margin: 0 auto; }
 .image-gallery-shell { width: 100%; margin: 22px 0 32px; }
 .image-gallery-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 12px; }
+.image-gallery-load-more { display: block; margin: 14px auto 0; padding: 9px 16px; border: 1px solid var(--border, #34343d); border-radius: 999px; background: var(--surface, #18181f); color: inherit; cursor: pointer; }
 .image-gallery-title { display: flex; align-items: baseline; gap: 9px; min-width: 0; }
 .image-gallery-title strong { color: var(--ink); font-size: 13px; font-weight: 650; }
 .image-gallery-title span { color: var(--muted); font-size: 11px; }

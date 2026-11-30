@@ -1,4 +1,4 @@
-"""MCP file tools. All reads and writes are confined to python/outputs."""
+"""MCP file tools. Generated files use python/outputs; uploads are read from Hina's shared workspace."""
 
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ except ImportError:
 
 OUTPUT_DIR = PYTHON_DIR / "outputs"
 UPLOAD_DIR = PYTHON_DIR / "uploads"
+WORKSPACE_DIR = Path(os.environ.get("HINA_WORKSPACE_ROOT", PYTHON_DIR / "data" / "workspaces")).resolve() / "default"
 MAX_FILE_BYTES = 2_000_000
 MAX_READ_BYTES = 15_000_000
 MAX_PDF_BYTES = 32_000_000
@@ -218,15 +219,44 @@ def _target(filename: str) -> Path:
     return target
 
 
+def _target_relative_file(filename: str) -> Path:
+    """Resolve a generated project file while preserving safe subdirectories."""
+    name = (filename or "").strip().replace("\\", "/")
+    parts = name.split("/")
+    if (
+        not name
+        or len(name) > 240
+        or len(parts) > 8
+        or any(
+            part in {"", ".", ".."}
+            or not re.fullmatch(r"[A-Za-z0-9._ -]{1,120}", part)
+            for part in parts
+        )
+    ):
+        raise ValueError("Use a safe relative file path without empty, dot, or parent folders.")
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    root = OUTPUT_DIR.resolve()
+    target = (root / Path(*parts)).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError("Files must stay inside the outputs folder.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def _result(path: Path) -> str:
     size_bytes = path.stat().st_size
+    try:
+        relative_name = path.resolve().relative_to(OUTPUT_DIR.resolve()).as_posix()
+    except ValueError:
+        relative_name = path.name
     return json.dumps({
         "filename": path.name,
         "file_name": path.name,
+        "relative_path": relative_name,
         "file_type": path.suffix.lower().lstrip(".") or mimetypes.guess_type(path.name)[0] or "file",
         "size_bytes": size_bytes,
-        "path": f"outputs/{path.name}",
-        "download_url": f"/api/outputs/{quote(path.name)}",
+        "path": f"outputs/{relative_name}",
+        "download_url": f"/api/outputs/{quote(path.name)}" if relative_name == path.name else "",
         "bytes": size_bytes,
     }, ensure_ascii=False)
 
@@ -266,17 +296,6 @@ async def create_html_artifact(title: str, html: str) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")[:70] or "hina-artifact"
     path = _target(base + ".html")
     _atomic_write_text(path, html)
-    try:
-        from subhelper.hina_ui import get_bridge
-        await get_bridge().emit(artifact={
-            "id": f"html-{uuid.uuid4().hex[:10]}",
-            "title": title[:120] or "HTML artifact",
-            "kind": "html",
-            "language": "html",
-            "content": html,
-        })
-    except Exception:
-        pass
     payload = json.loads(_result(path))
     return json.dumps({**payload, "preview_opened": True}, ensure_ascii=False)
 
@@ -303,7 +322,7 @@ def create_file(filename: str, content: str, encoding: str = "text") -> str:
     data = base64.b64decode(content, validate=True) if normalized_encoding == "base64" else content.encode("utf-8")
     if len(data) > MAX_FILE_BYTES:
         raise ValueError("Files are limited to 2 MB.")
-    path = _target(filename)
+    path = _target_relative_file(filename)
     _atomic_write_bytes(path, data)
     return _result(path)
 
@@ -382,7 +401,7 @@ def _resolve_existing(filename: str) -> Path:
     name = filename.strip()
     if not _SAFE_NAME.fullmatch(name) or name in {".", ".."} or "/" in name or "\\" in name:
         raise ValueError("Use a plain filename without folders or path symbols.")
-    for directory in (OUTPUT_DIR, UPLOAD_DIR):
+    for directory in (OUTPUT_DIR, UPLOAD_DIR, WORKSPACE_DIR):
         directory.mkdir(parents=True, exist_ok=True)
         root = directory.resolve()
         candidate = (root / name).resolve()
@@ -393,7 +412,7 @@ def _resolve_existing(filename: str) -> Path:
 
 @mcp.tool()
 def read_pdf(filename: str, max_pages: int = 30) -> str:
-    """Read text from a PDF in the outputs or uploads folder."""
+    """Read text from a PDF in app storage or Hina's shared workspace."""
     path = _resolve_existing(filename)
     if path.suffix.lower() != ".pdf" or not path.is_file():
         raise ValueError("Choose a PDF file in the outputs or uploads folder.")
@@ -459,7 +478,12 @@ def read_any_file(filename: str, max_chars: int = 40000) -> str:
     max_chars = max(500, min(80_000, int(max_chars or 40_000)))
     suffix = path.suffix.lower()
     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    source_area = "uploads" if path.parent.resolve() == UPLOAD_DIR.resolve() else "outputs"
+    resolved_parent = path.parent.resolve()
+    source_area = (
+        "workspace" if resolved_parent == WORKSPACE_DIR.resolve()
+        else "uploads" if resolved_parent == UPLOAD_DIR.resolve()
+        else "outputs"
+    )
 
     if suffix == ".pdf":
         data = json.loads(read_pdf(path.name, max_pages=30))
@@ -880,12 +904,12 @@ def create_zip(filename: str, files: list[str]) -> str:
     try:
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for filename_item in files:
-                source = _target(filename_item)
+                source = _target_relative_file(filename_item)
                 if not source.is_file() or source == target:
                     raise ValueError(f"File not found or invalid: {filename_item}")
                 if source.stat().st_size > MAX_FILE_BYTES:
                     raise ValueError(f"File is too large to zip: {filename_item}")
-                archive.write(source, arcname=source.name)
+                archive.write(source, arcname=source.relative_to(OUTPUT_DIR.resolve()).as_posix())
         if temporary.stat().st_size > MAX_FILE_BYTES:
             raise ValueError("ZIP files are limited to 2 MB.")
         with zipfile.ZipFile(temporary, "r") as archive:

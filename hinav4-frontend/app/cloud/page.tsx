@@ -22,7 +22,7 @@ import "../../features/chat/styles/chat.css";
 
 interface CloudFile {
   name: string;
-  area: "outputs" | "uploads";
+  area: "outputs" | "uploads" | "workspace";
   ext: string;
   category: "artifact" | "document" | "code" | "media" | "archive" | "other";
   sizeBytes: number;
@@ -86,7 +86,8 @@ export default function CloudPage() {
   }, []);
 
   useEffect(() => {
-    void loadFiles();
+    const frame = window.requestAnimationFrame(() => { void loadFiles(); });
+    return () => window.cancelAnimationFrame(frame);
   }, [loadFiles]);
 
   const openPreview = async (file: CloudFile) => {
@@ -197,7 +198,7 @@ export default function CloudPage() {
                     </span>
                   </div>
                   <span className="cloud-area-badge" data-area={file.area}>
-                    {file.area === "uploads" ? "Sent" : file.category === "artifact" ? "Artifact" : "Output"}
+                    {file.area === "workspace" || file.area === "uploads" ? "Sent" : file.category === "artifact" ? "Artifact" : "Output"}
                   </span>
                 </div>
                 <div className="cloud-card-actions">

@@ -218,8 +218,10 @@ export function MusicNowPlaying({ playback, disabled, pending, controlError, onC
   const [minimized, setMinimized] = useState(false);
   const [coverFailedFor, setCoverFailedFor] = useState<string | null>(null);
 
-  playbackRef.current = effectivePlayback;
-  reportRef.current = reportMusicState;
+  useEffect(() => {
+    playbackRef.current = effectivePlayback;
+    reportRef.current = reportMusicState;
+  }, [effectivePlayback, reportMusicState]);
 
   const publishState = useCallback((
     state: MusicPlayerState,
@@ -246,36 +248,40 @@ export function MusicNowPlaying({ playback, disabled, pending, controlError, onC
 
   // Load persisted UI preferences and last playing track on mount
   useEffect(() => {
-    try {
-      setCompact(window.localStorage.getItem(STORAGE_COMPACT_KEY) !== "false");
-      setMinimized(window.localStorage.getItem(STORAGE_MINIMIZED_KEY) === "true");
-    } catch {
-      setCompact(true);
-      setMinimized(false);
-    }
-    const saved = readPersistedState();
-    if (saved) {
-      setRestoredState(saved);
-      positionRef.current = saved.currentTime;
-      setPosition(saved.currentTime);
-      setDuration(saved.playback.duration ?? null);
-    }
+    const frame = window.requestAnimationFrame(() => {
+      try {
+        setCompact(window.localStorage.getItem(STORAGE_COMPACT_KEY) !== "false");
+        setMinimized(window.localStorage.getItem(STORAGE_MINIMIZED_KEY) === "true");
+      } catch {
+        setCompact(true);
+        setMinimized(false);
+      }
+      const saved = readPersistedState();
+      if (saved) {
+        setRestoredState(saved);
+        positionRef.current = saved.currentTime;
+        setPosition(saved.currentTime);
+        setDuration(saved.playback.duration ?? null);
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   // If live playback arrives from backend, clear fallback restoredState / matching localOverride
   useEffect(() => {
     if (playback) {
-      setRestoredState(null);
-      setLocalOverride((prev) => {
-        if (!prev) return null;
-        return prev.videoId === playback.videoId ? null : null;
+      const frame = window.requestAnimationFrame(() => {
+        setRestoredState(null);
+        setLocalOverride(null);
+        writePersistedState(
+          playback,
+          typeof playback.currentTime === "number" ? playback.currentTime : positionRef.current,
+          playback.state === "loading" ? latestState.current : playback.state,
+        );
       });
-      writePersistedState(
-        playback,
-        typeof playback.currentTime === "number" ? playback.currentTime : positionRef.current,
-        playback.state === "loading" ? latestState.current : playback.state,
-      );
+      return () => window.cancelAnimationFrame(frame);
     }
+    return undefined;
   }, [playback]);
 
   // Listen for recommendation card clicks so track switches even if parent/backend pending stalls
@@ -474,6 +480,25 @@ export function MusicNowPlaying({ playback, disabled, pending, controlError, onC
       setPlayerState("loading");
       if (typeof player.loadVideoById === "function") player.loadVideoById({ videoId: active.videoId, startSeconds: Math.floor(startSeconds) });
     }
+
+    // YouTube sometimes leaves hidden players in CUED/UNSTARTED without firing
+    // an error or state event. Never leave the UI spinning forever: surface an
+    // actionable blocked state so the user can start playback from a gesture.
+    const requestedCommand = command;
+    const loadTimeout = window.setTimeout(() => {
+      const current = playbackRef.current;
+      const currentPlayer = playerRef.current;
+      if (!current || !currentPlayer || `${current.videoId}:${current.commandId}` !== requestedCommand) return;
+      const state = currentPlayer.getPlayerState?.();
+      if ((state === -1 || state === 5) && !hasHydratedTrack.current) {
+        const message = "Playback did not start automatically. Press Play to start this track.";
+        latestState.current = "blocked";
+        setPlayerState("blocked");
+        setPlayerError(message);
+        publishState("blocked", currentPlayer, { errorMessage: message });
+      }
+    }, 12_000);
+    return () => window.clearTimeout(loadTimeout);
   }, [effectivePlayback, playerReady, publishState]);
 
   // Poll playback time & sync state with backend + localStorage
