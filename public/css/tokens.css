@@ -1,0 +1,89 @@
+/* ============================================================
+   HINA — Shared Design Tokens & Base Primitives
+   Imported by both index.html (chat) and live.html (voice).
+   ============================================================ */
+:root {
+  /* base surfaces */
+  --bg:            #08090c;
+  --surface:       #15161a;
+  --surface-2:     #1b1c22;
+  --border:        rgba(255,255,255,0.07);
+  --border-strong: rgba(255,255,255,0.14);
+
+  /* text */
+  --text-1: #ededf0;
+  --text-2: #9ea0a8;
+  --text-3: #6b6d76;
+
+  /* accent (interactive) */
+  --accent:      #7c8aff;
+  --accent-ink:  #eef0ff;
+  --accent-soft: rgba(124,138,255,0.14);
+  --accent-2:    #d66eeb;
+
+  /* glass / premium layer */
+  --glass-bg:      rgba(21,22,26,0.62);
+  --glass-border:  rgba(255,255,255,0.09);
+  --glow-accent:   0 0 0 1px rgba(124,138,255,0.18), 0 8px 30px rgba(124,138,255,0.12);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* user bubble */
+  --user-bg: #22242b;
+
+  /* markup */
+  --md-bold-color:     #f4f4f6;
+  --md-highlight-fg:   #bcd6ff;
+  --md-highlight-bg:   rgba(59,130,246,0.16);
+  --md-highlight-ring: rgba(59,130,246,0.35);
+
+  /* code */
+  --code-bg:      #0a0b0e;
+  --code-header:  #131419;
+  --code-border:  rgba(255,255,255,0.08);
+  --code-text:    #d8dae0;
+  --code-line-no: #4b4d57;
+
+  /* agent / send_state palette */
+  --state-idle:     110,113,122;
+  --state-think:    124,138,255;
+  --state-reason:   168,140,255;
+  --state-tool:      59,157,246;
+  --state-search:    45,190,190;
+  --state-success:   52,199,140;
+  --state-warn:     235,158, 52;
+  --state-error:    235, 90,100;
+  --state-voice:     45,209,230;
+  --state-creative: 214,110,235;
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text-1);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 15px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Scrollbars — quiet, thin, no track */
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: rgba(255,255,255,0.12);
+  border-radius: 10px;
+}
+::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.20); }
+
+::selection { background: rgba(124,138,255,0.35); color: #fff; }
+:focus-visible { outline: 2px solid rgba(124,138,255,0.6); outline-offset: 2px; }

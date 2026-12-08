@@ -17,7 +17,7 @@ if core_dir not in sys.path:
 from core import hina_sdk
 import requests
 from bs4 import BeautifulSoup
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 from core import hina_direct
 
 mcp = FastMCP("Web_search mcp")

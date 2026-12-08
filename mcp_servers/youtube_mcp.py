@@ -13,7 +13,7 @@ if core_dir not in sys.path:
 
 
 from core import hina_sdk
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 from mcp_helper import web_google
 from mcp_helper import gemini_helper
 from mcp_helper import duck_duck

@@ -1,13 +1,13 @@
 import os
 import mariadb
 from dotenv import load_dotenv
-load_dotenv()
+load_dotenv("/home/sourav/HINA-prod/.env", override=True)
 
 def query(sql: str, params: tuple = ()) -> list:
     conn = mariadb.connect(
         host=os.getenv("DB_HOST", "127.0.0.1"),
         user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD", f"{os.getenv("db_pass")}"),
+        password=os.getenv("db_pass"),
         database=os.getenv("DB_NAME", "hina_prod2"),
         port=int(os.getenv("DB_PORT", 3306)),
     )

@@ -12,7 +12,7 @@ if core_dir not in sys.path:
     sys.path.insert(0, core_dir)
 
 from core import hina_sdk
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 from mcp_helper import gemini_helper
 from mcp_helper import search_engine  # unified duckduckgo+google module
 from core import hina_direct

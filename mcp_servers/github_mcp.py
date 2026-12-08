@@ -55,7 +55,7 @@ if core_dir not in sys.path:
     sys.path.insert(0, core_dir)
 
 from core import hina_sdk
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 
 # -----------------------------------------------------------------------------
 # Setup

@@ -159,7 +159,7 @@ app.post('/voice/toggle', (req, res) => {
 // ============================================================
 const DB_CONFIG = {
     host: '127.0.0.1',
-    user: 'root',
+    user: 'hina',
     password: 'souravdp',
     database: 'hina_prod2'
 };

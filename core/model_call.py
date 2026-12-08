@@ -133,7 +133,7 @@ MODE_TIER_ORDER: dict[Mode, list[Tier]] = {
 }
 
 # Order providers are tried in, for a given tier (first = highest priority).
-PROVIDER_ORDER: list[str] = ["groq", "gemini", "github", "sambanova"]
+PROVIDER_ORDER: list[str] = ["groq", "gemini", "sambanova"]
 
 
 # --------------------------------------------------------------------------- #

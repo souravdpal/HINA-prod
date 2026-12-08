@@ -134,7 +134,7 @@ def get_img_res(file_loc: str):
 
     def build_kwargs():
         return dict(
-            model="qwen/qwen3.6-27b",
+            model="qwen/qwen3.8-27b",
             messages=[
                 {
                     "role": "user",

@@ -9,7 +9,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from core import model_call
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 from core import hina_sdk
 
 mcp = FastMCP("code server")
